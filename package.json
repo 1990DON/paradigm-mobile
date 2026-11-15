@@ -8,12 +8,13 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "backend:start": "tsx backendServer.ts",
-    "backend:test": "tsx backendApi.test.ts"
+    "backend:test": "tsx backendApi.test.ts",
+    "stage76:test": "tsx stage76.test.ts"
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "2.2.0",
-    "expo": "^57.0.0",
-    "expo-location": "~57.0.16",
+    "expo": "~57.0.32",
+    "expo-location": "~57.0.23",
     "expo-status-bar": "~57.0.1",
     "react": "19.2.3",
     "react-native": "0.86.3",

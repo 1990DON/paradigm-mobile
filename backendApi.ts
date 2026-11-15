@@ -9,6 +9,8 @@ import {
   parseNodeId,
   parseUserId,
   UserRecord,
+  NodeRecord,
+  validateNodeRecord,
 } from './canonicalDomain';
 import { ScoringPipeline, STAGE6_BASELINE_WALKING_POLICY, UNDEFINED_PARTICIPATION_POLICY, UNDEFINED_PRESENCE_POLICY } from './scoringPipeline';
 import { SessionProcessor } from './sessionProcessor';
@@ -86,6 +88,18 @@ export type DevelopmentBackend = {
   server: ReturnType<typeof createServer>;
 };
 
+export type NodeRegistryEntry = {
+  id: string;
+  name: string;
+  category: 'walking' | 'presence' | 'participation' | 'mixed';
+  verificationStatus: 'unverified' | 'verified';
+  geographicSource: string;
+  provenance: string;
+  version: number;
+  updatedAt: number;
+  canonical: NodeRecord;
+};
+
 export function createDevelopmentBackend(databaseFile: string): DevelopmentBackend {
   const persistence = new SQLiteSessionPersistence(databaseFile);
   const principalIdValue = parseUserId(
@@ -106,6 +120,19 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
     persistence.db.prepare(
       'INSERT OR IGNORE INTO nodes(id,record_json) VALUES (?, ?)',
     ).run(node.id, JSON.stringify(node));
+    const existingRegistry = persistence.db.prepare(
+      'SELECT id FROM node_registry WHERE id=?',
+    ).get(node.id);
+    if (!existingRegistry) {
+      const category =
+        node.id === 'court' ? 'participation'
+          : node.id === 'transit' ? 'presence'
+          : 'mixed';
+      persistence.db.prepare(
+        `INSERT INTO node_registry(id,name,category,verification_status,geographic_source,provenance,version,updated_at,record_json)
+         VALUES (?, ?, ?, 'unverified', 'legacy-prototype', 'No independently reviewed geography is available.', 1, ?, ?)`,
+      ).run(node.id, node.name, category, now, JSON.stringify(node));
+    }
   }
 
   const processor = new SessionProcessor(persistence);
@@ -118,7 +145,7 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
     if (method === 'GET' && url.pathname === '/v1/health') {
       json(response, 200, {
         status: 'ok',
-        schemaVersion: 1,
+        schemaVersion: 2,
         database: 'sqlite-development-reference',
       });
       return;
@@ -203,7 +230,108 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
     try {
       const path = url.pathname;
       const sessionMatch = path.match(/^\/v1\/sessions\/([^/]+)(\/(activate|complete|score))?$/);
-      if (method === 'POST' && path === '/v1/sessions') {
+      if (method === 'GET' && path === '/v1/nodes') {
+        const rows = persistence.db.prepare(
+          'SELECT record_json FROM node_registry ORDER BY name, id',
+        ).all() as Array<Record<string, unknown>>;
+        payload = {
+          nodes: rows.map((row) => {
+            const record = JSON.parse(String(row.record_json)) as NodeRecord;
+            const metadata = persistence.db.prepare(
+              'SELECT name,category,verification_status,geographic_source,provenance,version,updated_at FROM node_registry WHERE id=?',
+            ).get(record.id) as Record<string, unknown>;
+            return {
+              id: record.id,
+              name: metadata.name,
+              category: metadata.category,
+              verificationStatus: metadata.verification_status,
+              geographicSource: metadata.geographic_source,
+              provenance: metadata.provenance,
+              version: metadata.version,
+              updatedAt: metadata.updated_at,
+              canonical: record,
+            };
+          }),
+        };
+        status = 200;
+      } else if (method === 'GET' && path.startsWith('/v1/nodes/')) {
+        const id = decodeURIComponent(path.slice('/v1/nodes/'.length));
+        const row = persistence.db.prepare(
+          `SELECT name,category,verification_status,geographic_source,provenance,version,updated_at,record_json
+           FROM node_registry WHERE id=?`,
+        ).get(id) as Record<string, unknown> | undefined;
+        if (!row) {
+          status = 404;
+          payload = { error: { code: 'NODE_NOT_FOUND', message: 'Node is not registered.' } };
+        } else {
+          status = 200;
+          payload = {
+            node: {
+              id,
+              name: row.name,
+              category: row.category,
+              verificationStatus: row.verification_status,
+              geographicSource: row.geographic_source,
+              provenance: row.provenance,
+              version: row.version,
+              updatedAt: row.updated_at,
+              canonical: JSON.parse(String(row.record_json)),
+            },
+          };
+        }
+      } else if (method === 'POST' && path === '/v1/admin/nodes') {
+        const adminToken = process.env.PARADIGM_ADMIN_TOKEN;
+        const supplied = request.headers['x-admin-token'];
+        const candidateToken = Array.isArray(supplied) ? supplied[0] : supplied;
+        if (!adminToken || !candidateToken || !safeTokenMatches(candidateToken, adminToken)) {
+          status = 401;
+          payload = { error: { code: 'ADMIN_AUTHENTICATION_REQUIRED', message: 'A valid development administrator token is required.' } };
+        } else {
+          const id = typeof body.id === 'string' ? parseNodeId(body.id) : null;
+          const category = body.category;
+          const source = body.geographicSource;
+          const provenance = body.provenance;
+          const canonical = body.canonical;
+          if (!id || (category !== 'walking' && category !== 'presence' && category !== 'participation' && category !== 'mixed') ||
+            typeof source !== 'string' || !source.trim() ||
+            typeof provenance !== 'string' || !provenance.trim() ||
+            !canonical) {
+            status = 400;
+            payload = { error: { code: 'INVALID_NODE_REGISTRATION', message: 'Node registration fields are invalid.' } };
+          } else {
+            const validation = validateNodeRecord(canonical);
+            if (!validation.valid) {
+              status = 400;
+              payload = { error: { code: 'INVALID_NODE_GEOGRAPHY', errors: validation.errors } };
+            } else {
+              const existing = persistence.db.prepare(
+                'SELECT version FROM node_registry WHERE id=?',
+              ).get(id) as Record<string, unknown> | undefined;
+              const version = existing ? Number(existing.version) + 1 : 1;
+              const record = validation.value;
+              persistence.transaction((tx) => {
+                tx.saveNode(record);
+                persistence.db.prepare(
+                  `INSERT INTO node_registry(id,name,category,verification_status,geographic_source,provenance,version,updated_at,record_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     name=excluded.name, category=excluded.category,
+                     verification_status=excluded.verification_status,
+                     geographic_source=excluded.geographic_source,
+                     provenance=excluded.provenance, version=excluded.version,
+                     updated_at=excluded.updated_at, record_json=excluded.record_json`,
+                ).run(
+                  record.id, record.name, category,
+                  record.geography.verification === 'verified' ? 'verified' : 'unverified',
+                  source, provenance, version, Date.now(), JSON.stringify(record),
+                );
+              });
+              status = 200;
+              payload = { node: { id: record.id, name: record.name, category, verificationStatus: record.geography.verification, geographicSource: source, provenance, version, canonical: record } };
+            }
+          }
+        }
+      } else if (method === 'POST' && path === '/v1/sessions') {
         const id = parseActivitySessionId(typeof body.id === 'string' ? body.id : '');
         const category = body.category;
         if (!id || (category !== 'walking' && category !== 'presence' && category !== 'participation')) {

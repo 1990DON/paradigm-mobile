@@ -14,7 +14,7 @@ import {
   SessionPersistenceTransaction,
 } from './sessionProcessor';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 type SqlRow = Record<string, unknown>;
 
@@ -48,6 +48,18 @@ export class SQLiteSessionPersistence implements SessionPersistence {
       CREATE TABLE IF NOT EXISTS nodes (
         id TEXT PRIMARY KEY,
         record_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS node_registry (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL CHECK (category IN ('walking','presence','participation','mixed')),
+        verification_status TEXT NOT NULL CHECK (verification_status IN ('unverified','verified')),
+        geographic_source TEXT NOT NULL,
+        provenance TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        record_json TEXT NOT NULL,
+        FOREIGN KEY (id) REFERENCES nodes(id)
       );
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
@@ -108,6 +120,8 @@ export class SQLiteSessionPersistence implements SessionPersistence {
     ).get() as SqlRow | undefined;
     if (!existing) {
       this.db.prepare('INSERT INTO schema_version(version) VALUES (?)').run(SCHEMA_VERSION);
+    } else if (Number(existing.version) === 1) {
+      this.db.prepare('UPDATE schema_version SET version=? WHERE version=1').run(SCHEMA_VERSION);
     } else if (Number(existing.version) !== SCHEMA_VERSION) {
       throw new Error(`Unsupported SQLite schema version: ${String(existing.version)}`);
     }
@@ -153,7 +167,8 @@ export class SQLiteSessionPersistence implements SessionPersistence {
       },
       saveNode: (node) => {
         this.db.prepare(
-          'INSERT INTO nodes(id, record_json) VALUES (?, ?)',
+          `INSERT INTO nodes(id, record_json) VALUES (?, ?)
+           ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json`,
         ).run(node.id, JSON.stringify(node));
         staged.nodes = [...staged.nodes.filter((item) => item.id !== node.id), node];
       },
