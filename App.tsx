@@ -32,6 +32,7 @@ import {
   CompletedSession,
   deriveBehavioralSignals,
 } from './behavioralSignals';
+import { NodeInteractionPreview } from './NodeInteractionPreview';
 
 type Coordinate = {
   latitude: number;
@@ -56,6 +57,8 @@ type ParadigmMemory = {
 
 const PARADIGM_MEMORY_KEY = 'PARADIGM_MEMORY_V1';
 const WALKING_RECOVERY_KEY = 'PARADIGM_BACKEND_WALKING_RECOVERY_V1';
+const NODE_INTERACTION_PREVIEW_ENABLED =
+  process.env.EXPO_PUBLIC_NODE_INTERACTION_PREVIEW === 'true';
 
 function isParadigmMemory(value: unknown): value is ParadigmMemory {
   if (!value || typeof value !== 'object') return false;
@@ -712,7 +715,7 @@ export default function App() {
         showsUserLocation={!!userLocation}
         showsCompass={false}
       >
-        {nodes.map((node) => (
+        {!NODE_INTERACTION_PREVIEW_ENABLED && nodes.map((node) => (
           <Marker
             key={node.id}
             coordinate={node.coordinate}
@@ -757,15 +760,16 @@ export default function App() {
           </View>
         </View>
 
-        <View style={styles.xpBox}>
-          <Text style={styles.xpValue}>
-            {xpToday}
-          </Text>
-
-          <Text style={styles.xpLabel}>
-            XP TODAY
-          </Text>
-        </View>
+        {NODE_INTERACTION_PREVIEW_ENABLED ? (
+          <View style={styles.xpBox}>
+            <Text style={styles.xpLabel}>PREVIEW · READ ONLY</Text>
+          </View>
+        ) : (
+          <View style={styles.xpBox}>
+            <Text style={styles.xpValue}>{xpToday}</Text>
+            <Text style={styles.xpLabel}>XP TODAY</Text>
+          </View>
+        )}
       </View>
 
       {backendOrigin ? (
@@ -813,7 +817,9 @@ export default function App() {
         </View>
       ) : null}
 
-      {selectedNode ? (
+      {NODE_INTERACTION_PREVIEW_ENABLED ? (
+        <NodeInteractionPreview />
+      ) : selectedNode ? (
         <View style={styles.bottomPanel}>
           <View style={styles.debugSignals}>
             <Text style={styles.debugSignalText}>

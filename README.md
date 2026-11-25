@@ -108,6 +108,15 @@ Check TypeScript:
 npx tsc --noEmit
 ```
 
+### Read-only node interaction preview
+
+Set `EXPO_PUBLIC_NODE_INTERACTION_PREVIEW=true` before starting Expo to open the
+feature-flagged catalog of the 12 proposed node modes. The preview is read-only:
+it creates no sessions, observations, events, or XP, and hides the prototype's
+synthetic map markers and local XP display. Leave the flag unset or `false` for
+the existing app behavior. These catalog entries are previews, not live node
+eligibility or scoring policies.
+
 ## Repository Structure
 
 Key files currently include:
