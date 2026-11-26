@@ -55,10 +55,10 @@ export interface SessionPersistenceTransaction {
 }
 
 export interface SessionPersistence {
-  snapshot(): PersistenceSnapshot;
+  snapshot(): PersistenceSnapshot | Promise<PersistenceSnapshot>;
   transaction<T>(
     work: (transaction: SessionPersistenceTransaction) => T,
-  ): T;
+  ): T | Promise<T>;
 }
 
 /*
@@ -237,8 +237,8 @@ function sameXPEntry(first: XPEntry, second: XPEntry): boolean {
 export class SessionProcessor {
   constructor(private readonly persistence: SessionPersistence) {}
 
-  createSession(input: CreateSessionInput): ProcessingResult<ProcessingSession> {
-    return this.persistence.transaction((tx) => {
+  async createSession(input: CreateSessionInput): Promise<ProcessingResult<ProcessingSession>> {
+    return await this.persistence.transaction((tx) => {
       const snapshot = tx.snapshot;
       if (!snapshot.users.some((user) => user.id === input.userId)) {
         return { accepted: false, errors: ['User does not exist.'] };
@@ -324,8 +324,8 @@ export class SessionProcessor {
     });
   }
 
-  startSession(sessionId: ActivitySessionId, userId: UserRecord['id']): ProcessingResult<ProcessingSession> {
-    return this.persistence.transaction((tx) => {
+  async startSession(sessionId: ActivitySessionId, userId: UserRecord['id']): Promise<ProcessingResult<ProcessingSession>> {
+    return await this.persistence.transaction((tx) => {
       const session = tx.snapshot.sessions.find((item) => item.activity.id === sessionId);
       if (!session) return { accepted: false, errors: ['Session does not exist.'] };
       if (session.activity.userId !== userId) return { accepted: false, errors: ['User does not own this session.'] };
@@ -336,8 +336,8 @@ export class SessionProcessor {
     });
   }
 
-  acceptObservation(input: AcceptObservationInput): ProcessingResult<LocationObservation> {
-    return this.persistence.transaction((tx) => {
+  async acceptObservation(input: AcceptObservationInput): Promise<ProcessingResult<LocationObservation>> {
+    return await this.persistence.transaction((tx) => {
       const session = tx.snapshot.sessions.find((item) => item.activity.id === input.sessionId);
       if (!session) return { accepted: false, errors: ['Observation session does not exist.'] };
       const replay = recordLocationObservation(tx.snapshot.observations, input);
@@ -364,8 +364,8 @@ export class SessionProcessor {
     });
   }
 
-  acceptEvent(input: AcceptEventInput): ProcessingResult<CanonicalEventRecord> {
-    return this.persistence.transaction((tx) => {
+  async acceptEvent(input: AcceptEventInput): Promise<ProcessingResult<CanonicalEventRecord>> {
+    return await this.persistence.transaction((tx) => {
       const session = tx.snapshot.sessions.find((item) => item.activity.id === input.sessionId);
       if (!session) return { accepted: false, errors: ['Event session does not exist.'] };
       const replay = recordCanonicalEvent(tx.snapshot.events, input);
@@ -402,12 +402,12 @@ export class SessionProcessor {
     });
   }
 
-  completeSession(
+  async completeSession(
     sessionId: ActivitySessionId,
     userId: UserRecord['id'],
     completedAt: number,
-  ): ProcessingResult<ProcessingSession> {
-    return this.persistence.transaction((tx) => {
+  ): Promise<ProcessingResult<ProcessingSession>> {
+    return await this.persistence.transaction((tx) => {
       const current = tx.snapshot.sessions.find((item) => item.activity.id === sessionId);
       if (!current) return { accepted: false, errors: ['Session does not exist.'] };
       if (current.activity.userId !== userId) return { accepted: false, errors: ['User does not own this session.'] };
@@ -421,8 +421,8 @@ export class SessionProcessor {
     });
   }
 
-  recordAward(input: RecordAwardInput): ProcessingResult<XPEntry> {
-    return this.persistence.transaction((tx) => {
+  async recordAward(input: RecordAwardInput): Promise<ProcessingResult<XPEntry>> {
+    return await this.persistence.transaction((tx) => {
       const validation = validateXPEntry(
         input,
         tx.snapshot.sessions.map((item) => item.activity),
@@ -447,8 +447,8 @@ export class SessionProcessor {
     });
   }
 
-  getHistory(userId?: UserRecord['id']): CanonicalHistory {
-    const snapshot = this.persistence.snapshot();
+  async getHistory(userId?: UserRecord['id']): Promise<CanonicalHistory> {
+    const snapshot = await this.persistence.snapshot();
     const sessions = snapshot.sessions
       .filter((item) => !userId || item.activity.userId === userId)
       .slice()
@@ -474,8 +474,8 @@ export class SessionProcessor {
     };
   }
 
-  deriveState(userId?: UserRecord['id']): DerivedSessionState {
-    const history = this.getHistory(userId);
+  async deriveState(userId?: UserRecord['id']): Promise<DerivedSessionState> {
+    const history = await this.getHistory(userId);
     const xpByCategory: Record<ActivityCategory, number> = {
       walking: 0,
       presence: 0,

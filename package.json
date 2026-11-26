@@ -8,23 +8,37 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "backend:start": "tsx backendServer.ts",
+    "backend:production": "tsx productionServer.ts",
+    "backend:migrate": "tsx migrateProductionDatabase.ts",
     "backend:test": "tsx backendApi.test.ts",
-    "stage76:test": "tsx stage76.test.ts"
+    "stage76:test": "tsx stage76.test.ts",
+    "auth:test": "tsx supabaseAuth.test.ts",
+    "production-config:test": "tsx productionConfig.test.ts",
+    "domain:test": "tsx canonicalDomain.test.ts && tsx sessionProcessor.test.ts && tsx scoringPipeline.test.ts",
+    "registry:test": "tsx nodeInteractionRegistry.test.ts",
+    "test": "npm run backend:test && npm run domain:test && npm run stage76:test && npm run registry:test && npm run auth:test && npm run production-config:test"
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "2.2.0",
-    "expo": "~57.0.32",
-    "expo-location": "~57.0.23",
-    "expo-status-bar": "~57.0.1",
-    "react": "19.2.3",
-    "react-native": "0.86.3",
-    "react-native-maps": "1.27.2"
+    "expo": "^58.0.26",
+    "expo-location": "~58.0.22",
+    "expo-secure-store": "~58.0.3",
+    "expo-status-bar": "~58.0.5",
+    "jose": "^6.2.18",
+    "pg": "^8.23.1",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "react-native-maps": "1.29.11"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
-    "@types/react": "~19.2.4",
+    "@types/pg": "^8.23.1",
+    "@types/react": "~19.3.0",
     "tsx": "^4.23.15",
     "typescript": "~6.0.3"
+  },
+  "overrides": {
+    "shell-quote": "^1.11.0"
   },
   "private": true
 }

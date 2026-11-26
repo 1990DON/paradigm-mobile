@@ -2,6 +2,10 @@ import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createDevelopmentBackend, DEFAULT_LOOPBACK_HOST } from './backendApi';
 
+if (process.env.NODE_ENV === 'production') {
+  throw new Error('The SQLite development server cannot start in production; use backend:production.');
+}
+
 const databaseFile = resolve(
   process.env.PARADIGM_DB_PATH ?? '.data/paradigm-stage75.sqlite',
 );

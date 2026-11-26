@@ -121,7 +121,7 @@ function roundStage6WalkingXp(distanceMeters: number): number {
 export class ScoringPipeline {
   constructor(private readonly processor: SessionProcessor) {}
 
-  evaluate(input: ScoreActivityInput): ScoringResult {
+  async evaluate(input: ScoreActivityInput): Promise<ScoringResult> {
     if (
       input.policy.category === 'walking' &&
       (
@@ -170,7 +170,7 @@ export class ScoringPipeline {
       };
     }
 
-    const preliminaryHistory = this.processor.getHistory(input.userId);
+    const preliminaryHistory = await this.processor.getHistory(input.userId);
     const preliminarySession = preliminaryHistory.sessions.find(
       (item) => item.activity.id === input.sessionId,
     );
@@ -191,7 +191,7 @@ export class ScoringPipeline {
       };
     }
 
-    const history = this.processor.getHistory(input.userId);
+    const history = await this.processor.getHistory(input.userId);
     const sessionRecord = history.sessions.find(
       (item) => item.activity.id === input.sessionId,
     );
@@ -346,11 +346,11 @@ export class ScoringPipeline {
       };
     }
 
-    const accepted = this.processor.recordAward(candidate);
+    const accepted = await this.processor.recordAward(candidate);
     if (!accepted.accepted) {
       return { status: 'REJECTED', errors: accepted.errors };
     }
-    const saved = this.processor.getHistory(input.userId).xpEntries.find(
+    const saved = (await this.processor.getHistory(input.userId)).xpEntries.find(
       (entry) => entry.id === candidate.id,
     );
     return { status: 'ACCEPTED', award: saved ?? accepted.value };

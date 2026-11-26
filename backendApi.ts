@@ -8,13 +8,19 @@ import {
   CanonicalObservationId,
   parseNodeId,
   parseUserId,
+  UserId,
   UserRecord,
-  NodeRecord,
   validateNodeRecord,
 } from './canonicalDomain';
 import { ScoringPipeline, STAGE6_BASELINE_WALKING_POLICY, UNDEFINED_PARTICIPATION_POLICY, UNDEFINED_PRESENCE_POLICY } from './scoringPipeline';
 import { SessionProcessor } from './sessionProcessor';
 import { SQLiteSessionPersistence } from './sqlitePersistence';
+import { PostgreSQLSessionPersistence } from './postgresPersistence';
+import { createSupabaseAccessTokenVerifier } from './supabaseAuth';
+import {
+  BackendPersistence,
+  HttpReplay,
+} from './backendPersistence';
 
 export const DEFAULT_LOOPBACK_HOST = '127.0.0.1';
 const MAX_BODY_BYTES = 64 * 1024;
@@ -68,7 +74,11 @@ function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-function isTrustedFixtureRequest(body: Record<string, unknown>): boolean {
+function isTrustedFixtureRequest(
+  body: Record<string, unknown>,
+  authMode: 'development' | 'supabase',
+): boolean {
+  if (authMode !== 'development') return false;
   const expected = process.env.PARADIGM_DEV_TRUSTED_FIXTURE;
   return Boolean(expected) &&
     typeof body.trustedFixture === 'string' &&
@@ -81,24 +91,17 @@ function safeTokenMatches(actual: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export type DevelopmentBackend = {
-  persistence: SQLiteSessionPersistence;
+export type BackendInstance = {
+  persistence: BackendPersistence;
   processor: SessionProcessor;
   pipeline: ScoringPipeline;
   server: ReturnType<typeof createServer>;
 };
 
-export type NodeRegistryEntry = {
-  id: string;
-  name: string;
-  category: 'walking' | 'presence' | 'participation' | 'mixed';
-  verificationStatus: 'unverified' | 'verified';
-  geographicSource: string;
-  provenance: string;
-  version: number;
-  updatedAt: number;
-  canonical: NodeRecord;
-};
+export type DevelopmentBackend = BackendInstance;
+export type BackendAuthentication =
+  | { mode: 'development'; principal: UserRecord }
+  | { mode: 'supabase'; verifyToken: (token: string) => Promise<UserId | null> };
 
 export function createDevelopmentBackend(databaseFile: string): DevelopmentBackend {
   const persistence = new SQLiteSessionPersistence(databaseFile);
@@ -112,29 +115,34 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
     createdAt: now,
     updatedAt: now,
   };
-  persistence.db.prepare(
-    `INSERT OR IGNORE INTO users(id,record_json,created_at,updated_at)
-     VALUES (?, ?, ?, ?)`,
-  ).run(principal.id, JSON.stringify(principal), now, now);
-  for (const node of EXISTING_NODE_RECORDS) {
-    persistence.db.prepare(
-      'INSERT OR IGNORE INTO nodes(id,record_json) VALUES (?, ?)',
-    ).run(node.id, JSON.stringify(node));
-    const existingRegistry = persistence.db.prepare(
-      'SELECT id FROM node_registry WHERE id=?',
-    ).get(node.id);
-    if (!existingRegistry) {
-      const category =
-        node.id === 'court' ? 'participation'
-          : node.id === 'transit' ? 'presence'
-          : 'mixed';
-      persistence.db.prepare(
-        `INSERT INTO node_registry(id,name,category,verification_status,geographic_source,provenance,version,updated_at,record_json)
-         VALUES (?, ?, ?, 'unverified', 'legacy-prototype', 'No independently reviewed geography is available.', 1, ?, ?)`,
-      ).run(node.id, node.name, category, now, JSON.stringify(node));
-    }
-  }
+  persistence.ensureUser(principal);
+  persistence.seedLegacyNodes(EXISTING_NODE_RECORDS, now);
+  return createBackendServer(persistence, { mode: 'development', principal }, 'sqlite-development-reference');
+}
 
+export async function createProductionBackend(
+  databaseUrl: string,
+  supabaseUrl: string,
+): Promise<BackendInstance> {
+  const verifyToken = createSupabaseAccessTokenVerifier({
+    supabaseUrl,
+    nodeEnvironment: 'production',
+  });
+  const persistence = new PostgreSQLSessionPersistence(databaseUrl);
+  try {
+    await persistence.assertSchemaVersion();
+  } catch (error) {
+    await persistence.close();
+    throw error;
+  }
+  return createBackendServer(persistence, { mode: 'supabase', verifyToken }, 'supabase-postgresql');
+}
+
+export function createBackendServer(
+  persistence: BackendPersistence,
+  auth: BackendAuthentication,
+  databaseKind: string,
+): BackendInstance {
   const processor = new SessionProcessor(persistence);
   const pipeline = new ScoringPipeline(processor);
   const replayLocks = new Map<string, Promise<void>>();
@@ -143,34 +151,81 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
     const method = request.method ?? 'GET';
     const url = new URL(request.url ?? '/', 'http://localhost');
     if (method === 'GET' && url.pathname === '/v1/health') {
-      json(response, 200, {
-        status: 'ok',
-        schemaVersion: 2,
-        database: 'sqlite-development-reference',
-      });
+      try {
+        await persistence.healthcheck();
+        json(response, 200, {
+          status: 'ok',
+          schemaVersion: auth.mode === 'development' ? 2 : 1,
+          database: databaseKind,
+        });
+      } catch (error) {
+        process.stderr.write(
+          `Backend health check failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        json(response, 503, {
+          status: 'unavailable',
+          error: { code: 'PERSISTENCE_UNAVAILABLE', message: 'Backend persistence is unavailable.' },
+        });
+      }
       return;
     }
 
-    const configuredToken = process.env.PARADIGM_DEV_TOKEN;
-    if (!configuredToken) {
-      json(response, 503, {
-        error: { code: 'AUTH_NOT_CONFIGURED', message: 'Development API token is not configured.' },
-      });
-      return;
-    }
-    const suppliedToken = request.headers['x-api-key'];
-    const token = Array.isArray(suppliedToken) ? suppliedToken[0] : suppliedToken;
-    if (!token) {
-      json(response, 401, {
-        error: { code: 'AUTHENTICATION_REQUIRED', message: 'A development API token is required.' },
-      });
-      return;
-    }
-    if (!safeTokenMatches(token, configuredToken)) {
-      json(response, 403, {
-        error: { code: 'AUTHENTICATION_INVALID', message: 'Development API token is invalid.' },
-      });
-      return;
+    let principalId: UserId;
+    if (auth.mode === 'development') {
+      const configuredToken = process.env.PARADIGM_DEV_TOKEN;
+      if (!configuredToken) {
+        json(response, 503, {
+          error: { code: 'AUTH_NOT_CONFIGURED', message: 'Development API token is not configured.' },
+        });
+        return;
+      }
+      const suppliedToken = request.headers['x-api-key'];
+      const token = Array.isArray(suppliedToken) ? suppliedToken[0] : suppliedToken;
+      if (!token) {
+        json(response, 401, {
+          error: { code: 'AUTHENTICATION_REQUIRED', message: 'A development API token is required.' },
+        });
+        return;
+      }
+      if (!safeTokenMatches(token, configuredToken)) {
+        json(response, 403, {
+          error: { code: 'AUTHENTICATION_INVALID', message: 'Development API token is invalid.' },
+        });
+        return;
+      }
+      principalId = auth.principal.id;
+    } else {
+      const authorization = request.headers.authorization;
+      const match = typeof authorization === 'string'
+        ? authorization.match(/^Bearer ([^\s]+)$/)
+        : null;
+      if (!match) {
+        json(response, 401, {
+          error: { code: 'AUTHENTICATION_REQUIRED', message: 'A Supabase access token is required.' },
+        });
+        return;
+      }
+      try {
+        const verifiedUserId = await auth.verifyToken(match[1]);
+        if (!verifiedUserId) {
+          json(response, 401, {
+            error: { code: 'AUTHENTICATION_INVALID', message: 'Supabase access token is invalid.' },
+          });
+          return;
+        }
+        principalId = verifiedUserId;
+        const now = Date.now();
+        await persistence.ensureUser({
+          id: principalId,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } catch {
+        json(response, 503, {
+          error: { code: 'AUTHENTICATION_UNAVAILABLE', message: 'Identity verification is temporarily unavailable.' },
+        });
+        return;
+      }
     }
 
     let body: Record<string, unknown> = {};
@@ -181,7 +236,7 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
       const status = message === 'REQUEST_BODY_TOO_LARGE' ? 413 : 400;
       json(response, status, {
         error: { code: message, message: message === 'REQUEST_BODY_TOO_LARGE'
-          ? 'Request body exceeds the development limit.'
+          ? 'Request body exceeds the configured limit.'
           : 'Request body must be valid JSON.' },
       });
       return;
@@ -191,36 +246,74 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
       ? body.idempotencyKey
       : null;
     const route = `${method} ${url.pathname}`;
-    let replayRelease: (() => void) | null = null;
+    let replayRelease: (() => Promise<void>) | null = null;
+    const releaseReplayResource = async (): Promise<boolean> => {
+      try {
+        await replayRelease?.();
+        return true;
+      } catch {
+        return false;
+      }
+    };
     if (method !== 'GET' && replayKey) {
-      const previous = replayLocks.get(replayKey) ?? Promise.resolve();
+      const lockKey = JSON.stringify([principalId, route, replayKey]);
+      const previous = replayLocks.get(lockKey) ?? Promise.resolve();
       await previous;
       let releaseReplayLock: (() => void) | undefined;
       const current = new Promise<void>((resolve) => {
         releaseReplayLock = resolve;
       });
-      replayLocks.set(replayKey, current);
+      replayLocks.set(lockKey, current);
+      let releaseStoreLock: (() => Promise<void>) | null = null;
       replayRelease = () => {
         releaseReplayLock?.();
-        if (replayLocks.get(replayKey) === current) replayLocks.delete(replayKey);
+        if (replayLocks.get(lockKey) === current) replayLocks.delete(lockKey);
+        return releaseStoreLock ? releaseStoreLock() : Promise.resolve();
       };
-      const existing = persistence.db.prepare(
-        `SELECT request_hash,response_status,response_json
-         FROM http_replays WHERE replay_key=? AND user_id=? AND route=?`,
-      ).get(replayKey, principal.id, route) as Record<string, unknown> | undefined;
-      const requestHash = hash(body);
-      if (existing) {
-        if (String(existing.request_hash) !== requestHash) {
-          replayRelease?.();
-          json(response, 409, {
-            error: { code: 'IDEMPOTENCY_CONFLICT', message: 'Idempotency key was reused with a conflicting payload.' },
+      try {
+        releaseStoreLock = await persistence.acquireHttpReplayLock(
+          replayKey, principalId, route,
+        );
+      } catch {
+        if (!await releaseReplayResource()) {
+          json(response, 503, {
+            error: { code: 'PERSISTENCE_UNAVAILABLE', message: 'Request replay lock could not be released.' },
           });
           return;
         }
-        response.statusCode = Number(existing.response_status);
-        response.setHeader('content-type', 'application/json; charset=utf-8');
-        response.end(String(existing.response_json));
-        replayRelease?.();
+        json(response, 503, {
+          error: { code: 'PERSISTENCE_UNAVAILABLE', message: 'Request replay protection is temporarily unavailable.' },
+        });
+        return;
+      }
+      let existing: HttpReplay | null;
+      try {
+        existing = await persistence.getHttpReplay(replayKey, principalId, route);
+      } catch {
+        await releaseReplayResource();
+        json(response, 503, {
+          error: { code: 'PERSISTENCE_UNAVAILABLE', message: 'Request replay protection is temporarily unavailable.' },
+        });
+        return;
+      }
+      const requestHash = hash(body);
+      if (existing) {
+        if (existing.requestHash !== requestHash) {
+          const released = await releaseReplayResource();
+          json(response, released ? 409 : 503, {
+            error: released
+              ? { code: 'IDEMPOTENCY_CONFLICT', message: 'Idempotency key was reused with a conflicting payload.' }
+              : { code: 'PERSISTENCE_UNAVAILABLE', message: 'Request replay lock could not be released.' },
+          });
+          return;
+        }
+        if (!await releaseReplayResource()) {
+          json(response, 503, {
+            error: { code: 'PERSISTENCE_UNAVAILABLE', message: 'Request replay lock could not be released.' },
+          });
+          return;
+        }
+        json(response, existing.responseStatus, existing.response);
         return;
       }
     }
@@ -231,53 +324,17 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
       const path = url.pathname;
       const sessionMatch = path.match(/^\/v1\/sessions\/([^/]+)(\/(activate|complete|score))?$/);
       if (method === 'GET' && path === '/v1/nodes') {
-        const rows = persistence.db.prepare(
-          'SELECT record_json FROM node_registry ORDER BY name, id',
-        ).all() as Array<Record<string, unknown>>;
-        payload = {
-          nodes: rows.map((row) => {
-            const record = JSON.parse(String(row.record_json)) as NodeRecord;
-            const metadata = persistence.db.prepare(
-              'SELECT name,category,verification_status,geographic_source,provenance,version,updated_at FROM node_registry WHERE id=?',
-            ).get(record.id) as Record<string, unknown>;
-            return {
-              id: record.id,
-              name: metadata.name,
-              category: metadata.category,
-              verificationStatus: metadata.verification_status,
-              geographicSource: metadata.geographic_source,
-              provenance: metadata.provenance,
-              version: metadata.version,
-              updatedAt: metadata.updated_at,
-              canonical: record,
-            };
-          }),
-        };
+        payload = { nodes: await persistence.listNodeRegistry() };
         status = 200;
       } else if (method === 'GET' && path.startsWith('/v1/nodes/')) {
         const id = decodeURIComponent(path.slice('/v1/nodes/'.length));
-        const row = persistence.db.prepare(
-          `SELECT name,category,verification_status,geographic_source,provenance,version,updated_at,record_json
-           FROM node_registry WHERE id=?`,
-        ).get(id) as Record<string, unknown> | undefined;
-        if (!row) {
+        const node = await persistence.getNodeRegistry(id);
+        if (!node) {
           status = 404;
           payload = { error: { code: 'NODE_NOT_FOUND', message: 'Node is not registered.' } };
         } else {
           status = 200;
-          payload = {
-            node: {
-              id,
-              name: row.name,
-              category: row.category,
-              verificationStatus: row.verification_status,
-              geographicSource: row.geographic_source,
-              provenance: row.provenance,
-              version: row.version,
-              updatedAt: row.updated_at,
-              canonical: JSON.parse(String(row.record_json)),
-            },
-          };
+          payload = { node };
         }
       } else if (method === 'POST' && path === '/v1/admin/nodes') {
         const adminToken = process.env.PARADIGM_ADMIN_TOKEN;
@@ -285,7 +342,7 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
         const candidateToken = Array.isArray(supplied) ? supplied[0] : supplied;
         if (!adminToken || !candidateToken || !safeTokenMatches(candidateToken, adminToken)) {
           status = 401;
-          payload = { error: { code: 'ADMIN_AUTHENTICATION_REQUIRED', message: 'A valid development administrator token is required.' } };
+          payload = { error: { code: 'ADMIN_AUTHENTICATION_REQUIRED', message: 'A valid administrator token is required.' } };
         } else {
           const id = typeof body.id === 'string' ? parseNodeId(body.id) : null;
           const category = body.category;
@@ -304,30 +361,18 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
               status = 400;
               payload = { error: { code: 'INVALID_NODE_GEOGRAPHY', errors: validation.errors } };
             } else {
-              const existing = persistence.db.prepare(
-                'SELECT version FROM node_registry WHERE id=?',
-              ).get(id) as Record<string, unknown> | undefined;
-              const version = existing ? Number(existing.version) + 1 : 1;
               const record = validation.value;
-              persistence.transaction((tx) => {
-                tx.saveNode(record);
-                persistence.db.prepare(
-                  `INSERT INTO node_registry(id,name,category,verification_status,geographic_source,provenance,version,updated_at,record_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET
-                     name=excluded.name, category=excluded.category,
-                     verification_status=excluded.verification_status,
-                     geographic_source=excluded.geographic_source,
-                     provenance=excluded.provenance, version=excluded.version,
-                     updated_at=excluded.updated_at, record_json=excluded.record_json`,
-                ).run(
-                  record.id, record.name, category,
-                  record.geography.verification === 'verified' ? 'verified' : 'unverified',
-                  source, provenance, version, Date.now(), JSON.stringify(record),
-                );
-              });
+              const node = await persistence.registerNode({
+                id,
+                name: record.name,
+                category,
+                verificationStatus: record.geography.verification,
+                geographicSource: source,
+                provenance,
+                canonical: record,
+              }, Date.now());
               status = 200;
-              payload = { node: { id: record.id, name: record.name, category, verificationStatus: record.geography.verification, geographicSource: source, provenance, version, canonical: record } };
+              payload = { node };
             }
           }
         }
@@ -343,7 +388,7 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
           const walking = category === 'walking' && body.walking && typeof body.walking === 'object'
             ? body.walking as { distanceMeters: number; distanceSource: 'simulated' | 'manual' | 'measured' }
             : undefined;
-          if (walking?.distanceSource === 'measured' && !isTrustedFixtureRequest(body)) {
+          if (walking?.distanceSource === 'measured' && !isTrustedFixtureRequest(body, auth.mode)) {
             status = 400;
             payload = { error: { code: 'MEASURED_EVIDENCE_NOT_AUTHORIZED', message: 'Measured walking evidence requires an explicitly configured trusted development fixture.' } };
           } else {
@@ -352,8 +397,8 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
             body.participation && typeof body.participation === 'object'
             ? body.participation as { activityName: string; source: 'self_reported' | 'organized' }
             : undefined;
-          const result = processor.createSession({
-            id, userId: principal.id, category, startedAt, nodeId: nodeId ?? undefined,
+          const result = await processor.createSession({
+            id, userId: principalId, category, startedAt, nodeId: nodeId ?? undefined,
             walking, presence, participation,
           });
           status = result.accepted ? 201 : 400;
@@ -365,7 +410,7 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
       } else if (method === 'POST' && sessionMatch?.[3] === 'activate') {
         const id = parseActivitySessionId(decodeURIComponent(sessionMatch[1]));
         if (!id) throw new Error('INVALID_ID');
-        const result = processor.startSession(id, principal.id);
+        const result = await processor.startSession(id, principalId);
         status = result.accepted ? 200 : 409;
         payload = result.accepted
           ? { session: result.value }
@@ -381,13 +426,13 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
           status = 400;
           payload = { error: { code: 'INVALID_OBSERVATION', message: 'Observation fields are invalid.' } };
         } else {
-          const result = processor.acceptObservation({
-            id, idempotencyKey: body.idempotencyKey, userId: principal.id, sessionId,
+          const result = await processor.acceptObservation({
+            id, idempotencyKey: body.idempotencyKey, userId: principalId, sessionId,
             kind, nodeId: nodeId ?? undefined,
             observedAt,
             location: body.location && typeof body.location === 'object'
               ? body.location as { latitude: number; longitude: number } : undefined,
-            evidenceStatus: body.evidenceStatus === 'verified' && isTrustedFixtureRequest(body) ? 'verified'
+            evidenceStatus: body.evidenceStatus === 'verified' && isTrustedFixtureRequest(body, auth.mode) ? 'verified'
               : body.evidenceStatus === 'simulated' ? 'simulated' : 'unverified',
             source: typeof body.source === 'string' ? body.source : 'self_reported',
           });
@@ -414,11 +459,11 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
           payload = { error: { code: 'INVALID_EVENT', message: 'Event fields are invalid.' } };
         } else {
           const nodeId = typeof body.nodeId === 'string' ? parseNodeId(body.nodeId) : undefined;
-          const result = processor.acceptEvent({
-            id, idempotencyKey: body.idempotencyKey, userId: principal.id, sessionId,
+          const result = await processor.acceptEvent({
+            id, idempotencyKey: body.idempotencyKey, userId: principalId, sessionId,
             kind, nodeId: nodeId ?? undefined,
             occurredAt: typeof body.occurredAt === 'number' ? body.occurredAt : NaN,
-            evidenceStatus: body.evidenceStatus === 'verified' && isTrustedFixtureRequest(body) ? 'verified'
+            evidenceStatus: body.evidenceStatus === 'verified' && isTrustedFixtureRequest(body, auth.mode) ? 'verified'
               : body.evidenceStatus === 'simulated' ? 'simulated' : 'unverified',
             observationIds: validObservationIds,
           });
@@ -431,7 +476,7 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
         const id = parseActivitySessionId(decodeURIComponent(sessionMatch[1]));
         if (!id) throw new Error('INVALID_ID');
         const completedAt = typeof body.completedAt === 'number' ? body.completedAt : Date.now();
-        const result = processor.completeSession(id, principal.id, completedAt);
+        const result = await processor.completeSession(id, principalId, completedAt);
         status = result.accepted ? 200 : 409;
         payload = result.accepted
           ? { session: result.value }
@@ -448,44 +493,69 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
           status = 400;
           payload = { error: { code: 'INVALID_SCORE_REQUEST', message: 'Session and event ids are required.' } };
         } else {
-          const result = pipeline.evaluate({ userId: principal.id, sessionId: id, eventId, policy });
+          const result = await pipeline.evaluate({ userId: principalId, sessionId: id, eventId, policy });
           status = result.status === 'ACCEPTED' || result.status === 'IDEMPOTENT_REPLAY' ? 200
             : result.status === 'DEFERRED' ? 200 : 400;
           payload = result;
         }
       } else if (method === 'GET' && sessionMatch && !sessionMatch[3]) {
         const id = parseActivitySessionId(decodeURIComponent(sessionMatch[1]));
-        const session = id ? processor.getHistory(principal.id).sessions.find((item) => item.activity.id === id) : undefined;
+        const session = id ? (await processor.getHistory(principalId)).sessions.find((item) => item.activity.id === id) : undefined;
         status = session ? 200 : 404;
         payload = session ? { session } : { error: { code: 'SESSION_NOT_FOUND' } };
       } else if (method === 'GET' && path === '/v1/history') {
-        payload = { history: processor.getHistory(principal.id) };
+        payload = { history: await processor.getHistory(principalId) };
         status = 200;
       } else if (method === 'GET' && path === '/v1/xp') {
-        const history = processor.getHistory(principal.id);
-        payload = { xpEntries: history.xpEntries, totals: processor.deriveState(principal.id) };
+        const history = await processor.getHistory(principalId);
+        payload = { xpEntries: history.xpEntries, totals: await processor.deriveState(principalId) };
         status = 200;
       } else {
         status = 404;
         payload = { error: { code: 'ROUTE_NOT_FOUND', message: 'The requested API route does not exist.' } };
       }
     } catch (error) {
-      status = 400;
+      const invalidId = error instanceof Error && error.message === 'INVALID_ID';
+      status = invalidId ? 400 : auth.mode === 'supabase' ? 500 : 400;
+      if (auth.mode === 'supabase' && status === 500) {
+        process.stderr.write(
+          `Production API request failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
       payload = {
         error: {
-          code: error instanceof Error ? error.message : 'INVALID_REQUEST',
+          code: auth.mode === 'supabase' && status === 500
+            ? 'INTERNAL_ERROR'
+            : error instanceof Error ? error.message : 'INVALID_REQUEST',
           message: 'The request could not be processed.',
         },
       };
     }
 
     if (method !== 'GET' && replayKey && status < 500) {
-      persistence.db.prepare(
-        `INSERT OR IGNORE INTO http_replays(replay_key,user_id,route,request_hash,response_status,response_json)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(replayKey, principal.id, route, hash(body), status, JSON.stringify(payload));
+      try {
+        await persistence.saveHttpReplay({
+          replayKey,
+          userId: principalId,
+          route,
+          requestHash: hash(body),
+          responseStatus: status,
+          response: payload,
+        });
+      } catch {
+        if (!await releaseReplayResource()) {
+          json(response, 503, {
+            error: { code: 'PERSISTENCE_UNAVAILABLE', message: 'Request replay lock could not be released.' },
+          });
+          return;
+        }
+        json(response, 503, {
+          error: { code: 'PERSISTENCE_UNAVAILABLE', message: 'Request replay outcome could not be stored.' },
+        });
+        return;
+      }
     }
-    replayRelease?.();
+    await releaseReplayResource();
     json(response, status, payload);
   });
 

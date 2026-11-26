@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: paradigm-api
+    runtime: node
+    plan: starter
+    autoDeploy: false
+    buildCommand: npm ci --include=dev
+    startCommand: npm run backend:production
+    healthCheckPath: /v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: PARADIGM_ADMIN_TOKEN
+        sync: false

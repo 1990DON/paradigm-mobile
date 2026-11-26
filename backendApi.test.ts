@@ -3,9 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createDevelopmentBackend,
+  createBackendServer,
   DevelopmentBackend,
   DEFAULT_LOOPBACK_HOST,
 } from './backendApi';
+import { EXISTING_NODE_RECORDS, parseUserId } from './canonicalDomain';
+import { SQLiteSessionPersistence } from './sqlitePersistence';
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -25,7 +28,7 @@ async function close(backend: DevelopmentBackend): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     backend.server.close((error) => error ? reject(error) : resolve());
   });
-  backend.persistence.close();
+  await backend.persistence.close();
 }
 
 async function request(
@@ -185,6 +188,50 @@ async function runBackendApiTests(): Promise<void> {
     ((xp.value as { xpEntries: unknown[] }).xpEntries.length === 1),
     'Restarted XP ledger must contain exactly one award.',
   );
+
+  const identityStore = new SQLiteSessionPersistence(join(directory, 'identity.sqlite'));
+  identityStore.seedLegacyNodes(EXISTING_NODE_RECORDS, Date.now());
+  const authenticated = createBackendServer(
+    identityStore,
+    {
+      mode: 'supabase',
+      verifyToken: async (token) =>
+        token === 'signed-user-token' ? parseUserId('supabase-user-42') : null,
+    },
+    'test-postgresql',
+  );
+  const authenticatedAddress = await listen(authenticated);
+  const identityResponse = await fetch(
+    `http://${DEFAULT_LOOPBACK_HOST}:${authenticatedAddress.port}/v1/sessions`,
+    {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer signed-user-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        id: 'session-derived-identity',
+        userId: 'spoofed-client-user',
+        category: 'walking',
+        startedAt: 3000,
+        walking: { distanceMeters: 100, distanceSource: 'simulated' },
+      }),
+    },
+  );
+  const identityValue = await identityResponse.json() as {
+    session?: { activity?: { userId?: string } };
+  };
+  assert(identityResponse.status === 201, 'Verified bearer identity must create a session.');
+  assert(
+    identityValue.session?.activity?.userId === 'supabase-user-42',
+    'Session identity must come from the verified token, not request JSON.',
+  );
+  const sharedTokenOnly = await fetch(
+    `http://${DEFAULT_LOOPBACK_HOST}:${authenticatedAddress.port}/v1/history`,
+    { headers: { 'x-api-key': 'stage75-test-token' } },
+  );
+  assert(sharedTokenOnly.status === 401, 'Production authentication must reject the shared development-token header.');
+  await close(authenticated);
 
   await close(restarted);
   rmSync(directory, { recursive: true });

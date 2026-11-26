@@ -10,15 +10,20 @@ import {
 import {
   PersistenceSnapshot,
   ProcessingSession,
-  SessionPersistence,
   SessionPersistenceTransaction,
 } from './sessionProcessor';
+import {
+  BackendPersistence,
+  HttpReplay,
+  NodeRegistration,
+  NodeRegistryEntry,
+} from './backendPersistence';
 
 const SCHEMA_VERSION = 2;
 
 type SqlRow = Record<string, unknown>;
 
-export class SQLiteSessionPersistence implements SessionPersistence {
+export class SQLiteSessionPersistence implements BackendPersistence {
   readonly db: DatabaseSync;
   private readonly fileName: string;
 
@@ -30,6 +35,123 @@ export class SQLiteSessionPersistence implements SessionPersistence {
 
   close(): void {
     this.db.close();
+  }
+
+  healthcheck(): void {
+    this.db.prepare('SELECT 1').get();
+  }
+
+  ensureUser(user: UserRecord): void {
+    this.db.prepare(
+      `INSERT OR IGNORE INTO users(id,record_json,created_at,updated_at)
+       VALUES (?, ?, ?, ?)`,
+    ).run(user.id, JSON.stringify(user), user.createdAt, user.updatedAt);
+  }
+
+  seedLegacyNodes(nodes: readonly NodeRecord[], updatedAt: number): void {
+    for (const node of nodes) {
+      this.db.prepare(
+        'INSERT OR IGNORE INTO nodes(id,record_json) VALUES (?, ?)',
+      ).run(node.id, JSON.stringify(node));
+      const existing = this.db.prepare(
+        'SELECT id FROM node_registry WHERE id=?',
+      ).get(node.id);
+      if (!existing) {
+        const category =
+          node.id === 'court' ? 'participation'
+            : node.id === 'transit' ? 'presence'
+            : 'mixed';
+        this.db.prepare(
+          `INSERT INTO node_registry(id,name,category,verification_status,geographic_source,provenance,version,updated_at,record_json)
+           VALUES (?, ?, ?, 'unverified', 'legacy-prototype', 'No independently reviewed geography is available.', 1, ?, ?)`,
+        ).run(node.id, node.name, category, updatedAt, JSON.stringify(node));
+      }
+    }
+  }
+
+  listNodeRegistry(): NodeRegistryEntry[] {
+    const rows = this.db.prepare(
+      `SELECT id,name,category,verification_status,geographic_source,provenance,version,updated_at,record_json
+       FROM node_registry ORDER BY name,id`,
+    ).all() as SqlRow[];
+    return rows.map((row) => this.nodeRegistryEntry(row));
+  }
+
+  getNodeRegistry(id: string): NodeRegistryEntry | null {
+    const row = this.db.prepare(
+      `SELECT id,name,category,verification_status,geographic_source,provenance,version,updated_at,record_json
+       FROM node_registry WHERE id=?`,
+    ).get(id) as SqlRow | undefined;
+    return row ? this.nodeRegistryEntry(row) : null;
+  }
+
+  registerNode(node: NodeRegistration, updatedAt: number): NodeRegistryEntry {
+    return this.transaction(() => {
+      const existing = this.db.prepare(
+        'SELECT version FROM node_registry WHERE id=?',
+      ).get(node.id) as SqlRow | undefined;
+      const version = existing ? Number(existing.version) + 1 : 1;
+      this.db.prepare(
+        `INSERT INTO nodes(id,record_json) VALUES (?, ?)
+         ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json`,
+      ).run(node.id, JSON.stringify(node.canonical));
+      this.db.prepare(
+        `INSERT INTO node_registry(id,name,category,verification_status,geographic_source,provenance,version,updated_at,record_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name,category=excluded.category,
+           verification_status=excluded.verification_status,
+           geographic_source=excluded.geographic_source,provenance=excluded.provenance,
+           version=excluded.version,updated_at=excluded.updated_at,record_json=excluded.record_json`,
+      ).run(
+        node.id, node.name, node.category, node.verificationStatus,
+        node.geographicSource, node.provenance, version, updatedAt,
+        JSON.stringify(node.canonical),
+      );
+      return { ...node, version, updatedAt };
+    });
+  }
+
+  getHttpReplay(key: string, userId: string, route: string): HttpReplay | null {
+    const row = this.db.prepare(
+      `SELECT replay_key,user_id,route,request_hash,response_status,response_json
+       FROM http_replays WHERE replay_key=? AND user_id=? AND route=?`,
+    ).get(key, userId, route) as SqlRow | undefined;
+    return row ? {
+      replayKey: String(row.replay_key),
+      userId: String(row.user_id),
+      route: String(row.route),
+      requestHash: String(row.request_hash),
+      responseStatus: Number(row.response_status),
+      response: JSON.parse(String(row.response_json)),
+    } : null;
+  }
+
+  saveHttpReplay(replay: HttpReplay): void {
+    this.db.prepare(
+      `INSERT OR IGNORE INTO http_replays(replay_key,user_id,route,request_hash,response_status,response_json)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      replay.replayKey, replay.userId, replay.route, replay.requestHash,
+      replay.responseStatus, JSON.stringify(replay.response),
+    );
+  }
+
+  async acquireHttpReplayLock(): Promise<() => Promise<void>> {
+    return async () => {};
+  }
+
+  private nodeRegistryEntry(row: SqlRow): NodeRegistryEntry {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      category: String(row.category) as NodeRegistryEntry['category'],
+      verificationStatus: String(row.verification_status) as NodeRegistryEntry['verificationStatus'],
+      geographicSource: String(row.geographic_source),
+      provenance: String(row.provenance),
+      version: Number(row.version),
+      updatedAt: Number(row.updated_at),
+      canonical: JSON.parse(String(row.record_json)) as NodeRecord,
+    };
   }
 
   private initialize(): void {

@@ -11,7 +11,17 @@ import MapView, { Marker, Region } from 'react-native-maps';
 import * as Location from 'expo-location';
 import { StatusBar } from 'expo-status-bar';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { backendRequest, getConfiguredBackendOrigin, getDevelopmentToken, setDevelopmentToken } from './backendClient';
+import {
+  backendRequest,
+  getBackendAuthMode,
+  getConfiguredBackendOrigin,
+  getDevelopmentToken,
+  getSupabaseAccessToken,
+  setDevelopmentToken,
+  signInWithSupabase,
+  signOutFromSupabase,
+  signUpWithSupabase,
+} from './backendClient';
 import {
   deriveObservedWalkingDistance,
   DeviceLocationObservation,
@@ -59,6 +69,7 @@ const PARADIGM_MEMORY_KEY = 'PARADIGM_MEMORY_V1';
 const WALKING_RECOVERY_KEY = 'PARADIGM_BACKEND_WALKING_RECOVERY_V1';
 const NODE_INTERACTION_PREVIEW_ENABLED =
   process.env.EXPO_PUBLIC_NODE_INTERACTION_PREVIEW === 'true';
+const BACKEND_AUTH_MODE = getBackendAuthMode();
 
 function isParadigmMemory(value: unknown): value is ParadigmMemory {
   if (!value || typeof value !== 'object') return false;
@@ -103,8 +114,10 @@ export default function App() {
   >([]);
   const backendOrigin = getConfiguredBackendOrigin();
   const [backendToken, setBackendToken] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
   const [backendStatus, setBackendStatus] = useState(
-    backendOrigin ? 'BACKEND CONFIGURED · TOKEN REQUIRED' : 'LEGACY MODE',
+    backendOrigin ? 'BACKEND CONFIGURED · SIGN IN REQUIRED' : 'LEGACY MODE',
   );
   const [backendWalkingSessionId, setBackendWalkingSessionId] = useState<string | null>(null);
   const [backendWalkingObservations, setBackendWalkingObservations] = useState<DeviceLocationObservation[]>([]);
@@ -239,9 +252,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    getDevelopmentToken().then((token) => {
+    const storedToken = BACKEND_AUTH_MODE === 'development'
+      ? getDevelopmentToken()
+      : getSupabaseAccessToken();
+    storedToken.then((token) => {
       if (token) setBackendToken(token);
-    }).catch(() => undefined);
+    }).catch(() => setBackendStatus('AUTHENTICATION LOAD FAILED · SIGN IN AGAIN'));
     void hydrateWalkingRecovery();
     return () => {
       walkingCaptureActiveRef.current = false;
@@ -364,6 +380,31 @@ export default function App() {
     setBackendStatus(backendToken.trim()
       ? 'DEVELOPMENT TOKEN SAVED LOCALLY'
       : 'DEVELOPMENT TOKEN REMOVED');
+  }
+
+  async function authenticateSupabase(createAccount: boolean): Promise<void> {
+    try {
+      const sessionCreated = createAccount
+        ? await signUpWithSupabase(authEmail, authPassword)
+        : await signInWithSupabase(authEmail, authPassword);
+      setAuthPassword('');
+      if (createAccount && !sessionCreated) await signOutFromSupabase();
+      const token = await getSupabaseAccessToken();
+      setBackendToken(token ?? '');
+      setBackendStatus(sessionCreated
+        ? createAccount ? 'ACCOUNT CREATED · AUTHENTICATED' : 'SIGNED IN'
+        : 'CHECK YOUR EMAIL TO CONFIRM THE ACCOUNT');
+    } catch (error) {
+      setBackendStatus(
+        error instanceof Error ? `AUTHENTICATION FAILED · ${error.message}` : 'AUTHENTICATION FAILED',
+      );
+    }
+  }
+
+  async function signOut(): Promise<void> {
+    await signOutFromSupabase();
+    setBackendToken('');
+    setBackendStatus('SIGNED OUT');
   }
 
   async function runBackendParticipation(nodeId: string, activityName: string): Promise<void> {
@@ -783,18 +824,61 @@ export default function App() {
               <Text style={styles.backendButtonText}>RETRY WALK RECOVERY LOAD</Text>
             </Pressable>
           ) : null}
-          <TextInput
-            value={backendToken}
-            onChangeText={setBackendToken}
-            placeholder="Development API token (not bundled)"
-            placeholderTextColor="#888"
-            autoCapitalize="none"
-            secureTextEntry
-            style={styles.backendInput}
-          />
-          <Pressable onPress={() => void saveBackendToken()} style={styles.backendButton}>
-            <Text style={styles.backendButtonText}>SAVE DEVELOPMENT TOKEN</Text>
-          </Pressable>
+          {BACKEND_AUTH_MODE === 'development' ? (
+            <>
+              <TextInput
+                value={backendToken}
+                onChangeText={setBackendToken}
+                placeholder="Local development API token"
+                placeholderTextColor="#888"
+                autoCapitalize="none"
+                secureTextEntry
+                style={styles.backendInput}
+              />
+              <Pressable onPress={() => void saveBackendToken()} style={styles.backendButton}>
+                <Text style={styles.backendButtonText}>SAVE LOCAL DEVELOPMENT TOKEN</Text>
+              </Pressable>
+            </>
+          ) : backendToken ? (
+            <Pressable onPress={() => void signOut()} style={styles.backendButton}>
+              <Text style={styles.backendButtonText}>SIGN OUT</Text>
+            </Pressable>
+          ) : (
+            <>
+              <TextInput
+                value={authEmail}
+                onChangeText={setAuthEmail}
+                placeholder="Email"
+                placeholderTextColor="#888"
+                autoCapitalize="none"
+                keyboardType="email-address"
+                autoComplete="email"
+                style={styles.backendInput}
+              />
+              <TextInput
+                value={authPassword}
+                onChangeText={setAuthPassword}
+                placeholder="Password"
+                placeholderTextColor="#888"
+                autoCapitalize="none"
+                secureTextEntry
+                autoComplete="password"
+                style={styles.backendInput}
+              />
+              <Pressable
+                onPress={() => void authenticateSupabase(false)}
+                style={styles.backendButton}
+              >
+                <Text style={styles.backendButtonText}>SIGN IN</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => void authenticateSupabase(true)}
+                style={styles.backendButton}
+              >
+                <Text style={styles.backendButtonText}>CREATE ACCOUNT</Text>
+              </Pressable>
+            </>
+          )}
           <Pressable
             disabled={!walkingHydrated || walkingBusy}
             onPress={() =>

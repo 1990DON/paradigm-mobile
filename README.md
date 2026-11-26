@@ -6,7 +6,8 @@ Paradigm treats the relationship between a person and a physical place as someth
 
 Rather than reducing movement to steps, distance, or calories, Paradigm models movement sessions, node-level history, behavioral signals, and progression over time.
 
-This repository contains the mobile prototype and the progression/economic simulation work through Stage 6.
+This repository contains the mobile prototype, Stage 6 economy, Stage 7 backend
+integration, and production deployment foundations.
 
 ## Product Model
 
@@ -84,7 +85,9 @@ The repository uses:
 - React Native
 - Expo
 - AsyncStorage for local persistence
-- Development-stage simulation and validation modules
+- SQLite for local backend development and PostgreSQL for production persistence
+- Supabase Auth access-token verification and secure mobile token storage
+- Render and EAS build configuration for independently hosted backend/iOS builds
 
 Development has progressed incrementally through identifiable checkpoints preserved in the repository history.
 
@@ -145,8 +148,12 @@ https://github.com/1990DON/paradigm-engine
 
 **Stage 6 is closed through Checkpoint 6.5.**
 
-**Stage 7: backend structure.**
+**Stage 7.6 preserves walking integration; Stage 7.7 establishes production
+backend, authentication, and standalone-build foundations.**
 
-The next architectural phase is defining the client/backend ownership boundary, persistent entities, API boundaries, and authoritative state needed to move Paradigm beyond a purely local prototype.
+Production services have not been provisioned, the schema has not been applied to
+a live database, and no deployment or iOS build has been run. Production walking
+XP continues to require a separately approved verification path; node rewards,
+transit XP, and contextual boosts remain inactive.
 
 Paradigm remains an independently developed prototype. Real-world product validation and broader user adoption are still ahead.

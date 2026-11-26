@@ -1,50 +1,94 @@
-# Stage 7.5 Development Backend
+# Backend and Deployment
 
-Start on loopback with an environment-configured development token:
+## Local development
+
+Use the SQLite reference backend and a private development token:
 
 ```bash
-export PARADIGM_DEV_TOKEN='replace-with-a-local-development-token'
+export NODE_ENV=development
+export PARADIGM_DEV_TOKEN='replace-with-a-local-random-token'
 npm run backend:start
 ```
 
-The default database is `.data/paradigm-stage75.sqlite`, and the default loopback port is `8787`.
-Override them with `PARADIGM_DB_PATH` and `PARADIGM_PORT`. `PARADIGM_DEV_USER` defaults to `dev-user`.
+The backend binds to loopback (`127.0.0.1:8787`) and stores its reference database
+at `.data/paradigm-stage75.sqlite`. Override with `PARADIGM_DB_PATH` and
+`PARADIGM_PORT`. The Expo app uses this auth mode only when
+`EXPO_PUBLIC_BACKEND_AUTH_MODE=development`; the development token is local-only.
 
-Run the real SQLite and HTTP integration suite:
+Run API and persistence integration tests with `npm run backend:test`.
+
+## Production backend
+
+Production uses PostgreSQL and validates Supabase Auth access tokens on every
+authenticated API request. It derives the user ID from the signed token subject;
+request bodies never choose the authenticated user. JWTs must use a supported
+asymmetric signing key (ES256, ES384, RS256, RS384, or EdDSA), the
+`authenticated` role and audience, the configured Supabase issuer, and required
+expiration/issued-at claims. The API obtains public signing keys from Supabase's
+JWKS endpoint. Do not configure a legacy shared API token or expose a Supabase
+service-role key to the mobile application.
+
+Required Render environment variables:
+
+| Variable | Use |
+|---|---|
+| `NODE_ENV=production` | Selects the production-only server |
+| `DATABASE_URL` | TLS PostgreSQL connection URL; use Supabase's **session pooler** for the persistent Node service |
+| `SUPABASE_URL` | Supabase project origin, used as the JWT issuer/JWKS base |
+| `PARADIGM_ADMIN_TOKEN` | Private administrator credential, at least 32 characters |
+| `PORT` | Supplied by Render |
+
+`render.yaml` describes a persistent Render web service. Its `sync: false`
+variables must be set in the Render dashboard; no credentials are checked in.
+Render terminates public HTTPS and forwards requests to the Node process. The
+backend listens on `0.0.0.0` and uses only the configured PostgreSQL database;
+it has no Codespaces or local-file runtime dependency.
+
+Apply the checked-in schema to a **new, empty** Supabase project after configuring
+the production database URL:
 
 ```bash
-npm run backend:test
+npm run backend:migrate
 ```
 
-Health does not require authentication. All other endpoints require `x-api-key` containing
-`PARADIGM_DEV_TOKEN`.
+This command only applies schema DDL and does not copy or migrate existing data.
+The production server refuses to start when the schema is missing or unsupported.
+Prototype/fixture nodes are not seeded into the production database; real nodes
+must be registered through the authenticated administration workflow.
+Do not run it against a database containing existing application tables without
+reviewing the schema first.
 
-SQLite is a development/reference persistence adapter only. It does not provide production
-multi-instance isolation, distributed locking, HA durability, or production authentication.
+## Standalone iOS app
 
-## Stage 7.6 mobile development connection
-
-For Expo Go, configure only the HTTPS origin of a private development forwarding endpoint:
-
-```bash
-export EXPO_PUBLIC_BACKEND_ORIGIN='https://your-private-development-origin'
-npx expo start
-```
-
-Do not put `PARADIGM_DEV_TOKEN` or `PARADIGM_ADMIN_TOKEN` in `EXPO_PUBLIC_*` variables.
-Enter the development API token in the mobile backend panel. The token is stored locally with
-AsyncStorage and is not committed or placed in application source.
-
-Register no real pilot node through this workflow until independently established geography and
-approved provenance are available. Prototype node records remain unverified legacy identities.
-
-The backend node-administration route is:
+`eas.json` contains development, preview, and production build profiles.
+Configure these EAS environment variables for the target build profile:
 
 ```text
-POST /v1/admin/nodes
-x-admin-token: $PARADIGM_ADMIN_TOKEN
+EXPO_PUBLIC_BACKEND_ORIGIN=https://<your-render-service>
+EXPO_PUBLIC_BACKEND_AUTH_MODE=supabase
+EXPO_PUBLIC_SUPABASE_URL=https://<your-project>.supabase.co
+EXPO_PUBLIC_SUPABASE_ANON_KEY=<the-project-public-anon-key>
 ```
 
-It accepts the existing canonical Node record under `canonical`, plus `category`,
-`geographicSource`, and `provenance`. Verified canonical geography requires a valid point inside
-a valid polygon boundary. This route is not public.
+The public anon key is intended for app clients and is not a service credential.
+The app stores access and refresh tokens in iOS Keychain via Expo SecureStore;
+the backend validates access tokens independently. Set and verify the iOS bundle
+identifier in `app.json` against the Apple Developer account before creating a
+standalone build. No EAS build or store submission is performed by this repository
+configuration.
+
+## Economy and evidence boundaries
+
+The live Stage 6 walking policy remains 5 XP/km. Presence and participation reward
+policies remain disabled; the 12 city interaction modes remain read-only preview
+catalog entries. Production does not accept client-asserted verified evidence or
+the trusted development fixture. Walking submissions can be retained as
+unverified evidence, but production XP requires an independently approved and
+tested verification path before field use.
+
+## Validation
+
+```bash
+npx tsc --noEmit
+npm test
+```
