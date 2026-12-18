@@ -1,3 +1,5 @@
+import { assertConnectionStringDoesNotOverrideTls } from './postgresTls';
+
 export type ProductionConfig = {
   databaseUrl: string;
   supabaseUrl: string;
@@ -19,9 +21,7 @@ export function readDatabaseUrl(env: ProductionEnvironment = process.env): strin
   if (!['postgres:', 'postgresql:'].includes(parsedDatabaseUrl.protocol)) {
     throw new Error('DATABASE_URL must use the PostgreSQL protocol.');
   }
-  if (parsedDatabaseUrl.searchParams.get('sslmode') === 'disable') {
-    throw new Error('Production PostgreSQL connections must use TLS.');
-  }
+  assertConnectionStringDoesNotOverrideTls(databaseUrl);
   return databaseUrl;
 }
 

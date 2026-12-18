@@ -18,6 +18,10 @@ import {
   NodeRegistration,
   NodeRegistryEntry,
 } from './backendPersistence';
+import {
+  assertConnectionStringDoesNotOverrideTls,
+  createSecurePostgresSslOptions,
+} from './postgresTls';
 
 type JsonRow = { record_json: unknown };
 
@@ -53,9 +57,14 @@ export class PostgreSQLSessionPersistence implements BackendPersistence {
   readonly pool: Pool;
 
   constructor(config: PoolConfig | string) {
+    if (typeof config === 'string') {
+      assertConnectionStringDoesNotOverrideTls(config);
+    } else if (config.connectionString) {
+      assertConnectionStringDoesNotOverrideTls(config.connectionString);
+    }
     this.pool = new Pool(typeof config === 'string'
-      ? { connectionString: config, ssl: { rejectUnauthorized: true } }
-      : { ...config, ssl: config.ssl ?? { rejectUnauthorized: true } });
+      ? { connectionString: config, ssl: createSecurePostgresSslOptions() }
+      : { ...config, ssl: createSecurePostgresSslOptions(config.ssl) });
   }
 
   async close(): Promise<void> {

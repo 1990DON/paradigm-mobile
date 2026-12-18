@@ -38,11 +38,16 @@ Required Render environment variables:
 | `PARADIGM_ADMIN_TOKEN` | Private administrator credential, at least 32 characters |
 | `PORT` | Supplied by Render |
 
+PostgreSQL TLS uses the checked-in Supabase `prod-ca-2021.crt` root with
+certificate and hostname verification enabled. Keep TLS options out of
+`DATABASE_URL`; the service configures the CA and `rejectUnauthorized: true`
+directly for both persistence and migration connections.
+
 `render.yaml` describes a persistent Render web service. Its `sync: false`
 variables must be set in the Render dashboard; no credentials are checked in.
 Render terminates public HTTPS and forwards requests to the Node process. The
 backend listens on `0.0.0.0` and uses only the configured PostgreSQL database;
-it has no Codespaces or local-file runtime dependency.
+it has no Codespaces or user-home runtime dependency.
 
 Apply the checked-in schema to a **new, empty** Supabase project after configuring
 the production database URL:

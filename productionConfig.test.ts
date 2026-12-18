@@ -15,7 +15,7 @@ function expectFailure(work: () => unknown, message: string): void {
 }
 
 const validEnvironment = {
-  DATABASE_URL: 'postgresql://db.example.test:5432/paradigm?sslmode=require',
+  DATABASE_URL: 'postgresql://db.example.test:5432/paradigm',
   SUPABASE_URL: 'https://project.supabase.co',
   PARADIGM_ADMIN_TOKEN: 'a'.repeat(32),
   PORT: '10000',
@@ -37,7 +37,14 @@ expectFailure(
     ...validEnvironment,
     DATABASE_URL: 'postgresql://db.example.test/paradigm?sslmode=disable',
   }),
-  'Production must reject disabled database TLS.',
+  'Production must reject URL parameters that override strict database TLS.',
+);
+expectFailure(
+  () => readProductionConfig({
+    ...validEnvironment,
+    DATABASE_URL: 'postgresql://db.example.test/paradigm?sslmode=no-verify',
+  }),
+  'Production must reject URL parameters that disable certificate verification.',
 );
 expectFailure(
   () => readProductionConfig({ ...validEnvironment, PARADIGM_ADMIN_TOKEN: 'short' }),

@@ -2,12 +2,13 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Pool, PoolClient } from 'pg';
 import { readDatabaseUrl } from './productionConfig';
+import { createSecurePostgresSslOptions } from './postgresTls';
 
 async function migrate(): Promise<void> {
   const databaseUrl = readDatabaseUrl();
   const pool = new Pool({
     connectionString: databaseUrl,
-    ssl: { rejectUnauthorized: true },
+    ssl: createSecurePostgresSslOptions(),
     max: 1,
   });
   let client: PoolClient | null = null;
