@@ -89,4 +89,308 @@ ALTER TABLE events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE xp_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE http_replays ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE users FORCE ROW LEVEL SECURITY;
+ALTER TABLE nodes FORCE ROW LEVEL SECURITY;
+ALTER TABLE node_registry FORCE ROW LEVEL SECURITY;
+ALTER TABLE sessions FORCE ROW LEVEL SECURITY;
+ALTER TABLE observations FORCE ROW LEVEL SECURITY;
+ALTER TABLE events FORCE ROW LEVEL SECURITY;
+ALTER TABLE xp_entries FORCE ROW LEVEL SECURITY;
+ALTER TABLE http_replays FORCE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_roles
+    WHERE rolname = 'paradigm_runtime'
+      AND rolcanlogin
+      AND NOT rolsuper
+      AND NOT rolcreatedb
+      AND NOT rolcreaterole
+      AND NOT rolreplication
+      AND NOT rolbypassrls
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_roles elevated
+    WHERE elevated.rolbypassrls
+      AND pg_has_role('paradigm_runtime', elevated.rolname, 'USAGE')
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_auth_members membership
+    JOIN pg_roles runtime ON runtime.oid = membership.member
+    WHERE runtime.rolname = 'paradigm_runtime'
+  ) THEN
+    RAISE EXCEPTION 'paradigm_runtime must be a standalone non-administrative login without RLS bypass';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_roles
+    WHERE rolname = 'paradigm_node_admin'
+      AND rolcanlogin
+      AND NOT rolsuper
+      AND NOT rolcreatedb
+      AND NOT rolcreaterole
+      AND NOT rolreplication
+      AND NOT rolbypassrls
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_roles elevated
+    WHERE elevated.rolbypassrls
+      AND pg_has_role('paradigm_node_admin', elevated.rolname, 'USAGE')
+  ) OR EXISTS (
+    SELECT 1
+    FROM pg_auth_members membership
+    JOIN pg_roles node_admin ON node_admin.oid = membership.member
+    WHERE node_admin.rolname = 'paradigm_node_admin'
+  ) THEN
+    RAISE EXCEPTION 'paradigm_node_admin must be a standalone non-administrative login without RLS bypass';
+  END IF;
+END
+$$;
+
+REVOKE CREATE ON SCHEMA public
+FROM PUBLIC, anon, authenticated, paradigm_runtime, paradigm_node_admin;
+
+REVOKE ALL ON TABLE
+  users,
+  nodes,
+  node_registry,
+  sessions,
+  observations,
+  events,
+  xp_entries,
+  http_replays,
+  schema_version
+FROM PUBLIC, anon, authenticated;
+
+REVOKE ALL ON TABLE
+  users,
+  nodes,
+  node_registry,
+  sessions,
+  observations,
+  events,
+  xp_entries,
+  http_replays,
+  schema_version
+FROM paradigm_runtime, paradigm_node_admin;
+
+GRANT SELECT ON TABLE users, sessions, observations, events, xp_entries
+TO authenticated;
+
+GRANT USAGE ON SCHEMA public, auth TO paradigm_runtime;
+GRANT EXECUTE ON FUNCTION auth.uid() TO paradigm_runtime;
+GRANT SELECT ON TABLE schema_version, nodes, node_registry
+TO paradigm_runtime;
+GRANT SELECT, INSERT, UPDATE ON TABLE users, sessions
+TO paradigm_runtime;
+GRANT SELECT, INSERT ON TABLE observations, events, xp_entries, http_replays
+TO paradigm_runtime;
+
+GRANT USAGE ON SCHEMA public TO paradigm_node_admin;
+GRANT SELECT, INSERT, UPDATE ON TABLE nodes, node_registry
+TO paradigm_node_admin;
+
+DROP POLICY IF EXISTS users_select_own ON users;
+CREATE POLICY users_select_own
+  ON users FOR SELECT TO authenticated
+  USING (id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS users_runtime_select_own ON users;
+CREATE POLICY users_runtime_select_own
+  ON users FOR SELECT TO paradigm_runtime
+  USING (id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS users_runtime_insert_own ON users;
+CREATE POLICY users_runtime_insert_own
+  ON users FOR INSERT TO paradigm_runtime
+  WITH CHECK (id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS users_runtime_update_own ON users;
+CREATE POLICY users_runtime_update_own
+  ON users FOR UPDATE TO paradigm_runtime
+  USING (id = (SELECT auth.uid()::text))
+  WITH CHECK (id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS sessions_select_own ON sessions;
+CREATE POLICY sessions_select_own
+  ON sessions FOR SELECT TO authenticated
+  USING (user_id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS sessions_runtime_select_own ON sessions;
+CREATE POLICY sessions_runtime_select_own
+  ON sessions FOR SELECT TO paradigm_runtime
+  USING (user_id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS sessions_runtime_insert_own ON sessions;
+CREATE POLICY sessions_runtime_insert_own
+  ON sessions FOR INSERT TO paradigm_runtime
+  WITH CHECK (user_id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS sessions_runtime_update_own ON sessions;
+CREATE POLICY sessions_runtime_update_own
+  ON sessions FOR UPDATE TO paradigm_runtime
+  USING (user_id = (SELECT auth.uid()::text))
+  WITH CHECK (user_id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS observations_select_own ON observations;
+CREATE POLICY observations_select_own
+  ON observations FOR SELECT TO authenticated
+  USING (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = observations.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS observations_runtime_select_own ON observations;
+CREATE POLICY observations_runtime_select_own
+  ON observations FOR SELECT TO paradigm_runtime
+  USING (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = observations.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS observations_runtime_insert_own ON observations;
+CREATE POLICY observations_runtime_insert_own
+  ON observations FOR INSERT TO paradigm_runtime
+  WITH CHECK (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = observations.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS events_select_own ON events;
+CREATE POLICY events_select_own
+  ON events FOR SELECT TO authenticated
+  USING (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = events.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS events_runtime_select_own ON events;
+CREATE POLICY events_runtime_select_own
+  ON events FOR SELECT TO paradigm_runtime
+  USING (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = events.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS events_runtime_insert_own ON events;
+CREATE POLICY events_runtime_insert_own
+  ON events FOR INSERT TO paradigm_runtime
+  WITH CHECK (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = events.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS xp_entries_select_own ON xp_entries;
+CREATE POLICY xp_entries_select_own
+  ON xp_entries FOR SELECT TO authenticated
+  USING (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = xp_entries.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS xp_entries_runtime_select_own ON xp_entries;
+CREATE POLICY xp_entries_runtime_select_own
+  ON xp_entries FOR SELECT TO paradigm_runtime
+  USING (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = xp_entries.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS xp_entries_runtime_insert_own ON xp_entries;
+CREATE POLICY xp_entries_runtime_insert_own
+  ON xp_entries FOR INSERT TO paradigm_runtime
+  WITH CHECK (
+    user_id = (SELECT auth.uid()::text)
+    AND EXISTS (
+      SELECT 1 FROM sessions
+      WHERE sessions.id = xp_entries.session_id
+        AND sessions.user_id = (SELECT auth.uid()::text)
+    )
+  );
+
+DROP POLICY IF EXISTS http_replays_runtime_select_own ON http_replays;
+CREATE POLICY http_replays_runtime_select_own
+  ON http_replays FOR SELECT TO paradigm_runtime
+  USING (user_id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS http_replays_runtime_insert_own ON http_replays;
+CREATE POLICY http_replays_runtime_insert_own
+  ON http_replays FOR INSERT TO paradigm_runtime
+  WITH CHECK (user_id = (SELECT auth.uid()::text));
+
+DROP POLICY IF EXISTS nodes_runtime_select ON nodes;
+CREATE POLICY nodes_runtime_select
+  ON nodes FOR SELECT TO paradigm_runtime
+  USING (true);
+
+DROP POLICY IF EXISTS node_registry_runtime_select ON node_registry;
+CREATE POLICY node_registry_runtime_select
+  ON node_registry FOR SELECT TO paradigm_runtime
+  USING (true);
+
+DROP POLICY IF EXISTS nodes_admin_select ON nodes;
+CREATE POLICY nodes_admin_select
+  ON nodes FOR SELECT TO paradigm_node_admin
+  USING (true);
+
+DROP POLICY IF EXISTS nodes_admin_insert ON nodes;
+CREATE POLICY nodes_admin_insert
+  ON nodes FOR INSERT TO paradigm_node_admin
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS nodes_admin_update ON nodes;
+CREATE POLICY nodes_admin_update
+  ON nodes FOR UPDATE TO paradigm_node_admin
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS node_registry_admin_select ON node_registry;
+CREATE POLICY node_registry_admin_select
+  ON node_registry FOR SELECT TO paradigm_node_admin
+  USING (true);
+
+DROP POLICY IF EXISTS node_registry_admin_insert ON node_registry;
+CREATE POLICY node_registry_admin_insert
+  ON node_registry FOR INSERT TO paradigm_node_admin
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS node_registry_admin_update ON node_registry;
+CREATE POLICY node_registry_admin_update
+  ON node_registry FOR UPDATE TO paradigm_node_admin
+  USING (true)
+  WITH CHECK (true);
+
 INSERT INTO schema_version(version) VALUES (1) ON CONFLICT (version) DO NOTHING;

@@ -24,6 +24,36 @@ import {
 } from './postgresTls';
 
 type JsonRow = { record_json: unknown };
+type ConnectionConfig = PoolConfig | string;
+
+const protectedTableNames = [
+  'users',
+  'nodes',
+  'node_registry',
+  'sessions',
+  'observations',
+  'events',
+  'xp_entries',
+  'http_replays',
+  'schema_version',
+];
+
+function createPool(config: ConnectionConfig): Pool {
+  if (typeof config === 'string') {
+    assertConnectionStringDoesNotOverrideTls(config);
+    return new Pool({
+      connectionString: config,
+      ssl: createSecurePostgresSslOptions(),
+    });
+  }
+  if (config.connectionString) {
+    assertConnectionStringDoesNotOverrideTls(config.connectionString);
+  }
+  return new Pool({
+    ...config,
+    ssl: createSecurePostgresSslOptions(config.ssl),
+  });
+}
 
 function decode<T>(value: unknown): T {
   return (typeof value === 'string' ? JSON.parse(value) : value) as T;
@@ -53,22 +83,142 @@ async function loadSnapshot(client: PoolClient): Promise<PersistenceSnapshot> {
   };
 }
 
+async function withUserTransaction<T>(
+  pool: Pool,
+  userId: string,
+  work: (client: PoolClient) => Promise<T>,
+  readOnly = false,
+): Promise<T> {
+  if (!userId) throw new Error('A verified user identity is required for PostgreSQL access.');
+  const client = await pool.connect();
+  let transactionOpen = false;
+  let releaseError: Error | undefined;
+  try {
+    await client.query(readOnly
+      ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'
+      : 'BEGIN ISOLATION LEVEL READ COMMITTED');
+    transactionOpen = true;
+    await client.query(
+      "SELECT set_config('request.jwt.claim.sub', $1, true)",
+      [userId],
+    );
+    const identity = await client.query<{ user_id: string | null }>(
+      'SELECT auth.uid()::text AS user_id',
+    );
+    if (identity.rows[0]?.user_id !== userId) {
+      throw new Error('PostgreSQL auth.uid() did not match the verified request identity.');
+    }
+    const result = await work(client);
+    await client.query('COMMIT');
+    transactionOpen = false;
+    return result;
+  } catch (error) {
+    if (transactionOpen) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        releaseError = rollbackError instanceof Error
+          ? rollbackError
+          : new Error(String(rollbackError));
+        throw new AggregateError(
+          [error, rollbackError],
+          'PostgreSQL request transaction and rollback both failed.',
+        );
+      }
+    }
+    throw error;
+  } finally {
+    client.release(releaseError);
+  }
+}
+
+async function assertRestrictedRole(
+  pool: Pool,
+  expectedRole: 'paradigm_runtime' | 'paradigm_node_admin',
+): Promise<void> {
+  const result = await pool.query<{
+    role_name: string;
+    can_login: boolean;
+    is_superuser: boolean;
+    can_create_db: boolean;
+    can_create_role: boolean;
+    can_replicate: boolean;
+    bypass_rls: boolean;
+    inherits_bypass_role: boolean;
+    inherits_other_application_role: boolean;
+    inherits_any_role: boolean;
+    inherits_table_owner: boolean;
+    owns_application_table: boolean;
+    can_create_in_public: boolean;
+  }>(
+    `SELECT r.rolname AS role_name,
+            r.rolcanlogin AS can_login,
+            r.rolsuper AS is_superuser,
+            r.rolcreatedb AS can_create_db,
+            r.rolcreaterole AS can_create_role,
+            r.rolreplication AS can_replicate,
+            r.rolbypassrls AS bypass_rls,
+            EXISTS (
+              SELECT 1
+              FROM pg_roles elevated
+              WHERE elevated.rolbypassrls
+                AND elevated.oid <> r.oid
+                AND pg_has_role(r.oid, elevated.oid, 'USAGE')
+            ) AS inherits_bypass_role,
+            CASE WHEN $2 = 'paradigm_runtime'
+              THEN pg_has_role(r.oid, 'paradigm_node_admin', 'USAGE')
+              ELSE pg_has_role(r.oid, 'paradigm_runtime', 'USAGE')
+            END AS inherits_other_application_role,
+            EXISTS (
+              SELECT 1 FROM pg_auth_members membership
+              WHERE membership.member = r.oid
+            ) AS inherits_any_role,
+            EXISTS (
+              SELECT 1
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public'
+                AND c.relname = ANY($1::text[])
+                AND c.relowner <> r.oid
+                AND pg_has_role(r.oid, c.relowner, 'USAGE')
+            ) AS inherits_table_owner,
+            EXISTS (
+              SELECT 1
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public'
+                AND c.relname = ANY($1::text[])
+                AND c.relowner = r.oid
+            ) AS owns_application_table,
+            has_schema_privilege(r.rolname, 'public', 'CREATE') AS can_create_in_public
+     FROM pg_roles r
+     WHERE r.rolname = current_user`,
+    [protectedTableNames, expectedRole],
+  );
+  const role = result.rows[0];
+  if (!role || role.role_name !== expectedRole || !role.can_login ||
+      role.is_superuser || role.can_create_db ||
+      role.can_create_role || role.can_replicate || role.bypass_rls ||
+      role.inherits_bypass_role || role.inherits_other_application_role ||
+      role.inherits_any_role || role.inherits_table_owner ||
+      role.owns_application_table || role.can_create_in_public) {
+    throw new Error(
+      `${expectedRole} must be the current non-owner login without administrative or RLS-bypass privileges.`,
+    );
+  }
+}
+
 export class PostgreSQLSessionPersistence implements BackendPersistence {
   readonly pool: Pool;
+  readonly nodeAdminPool: Pool;
 
-  constructor(config: PoolConfig | string) {
-    if (typeof config === 'string') {
-      assertConnectionStringDoesNotOverrideTls(config);
-    } else if (config.connectionString) {
-      assertConnectionStringDoesNotOverrideTls(config.connectionString);
-    }
-    this.pool = new Pool(typeof config === 'string'
-      ? { connectionString: config, ssl: createSecurePostgresSslOptions() }
-      : { ...config, ssl: createSecurePostgresSslOptions(config.ssl) });
+  constructor(config: ConnectionConfig, nodeAdminConfig: ConnectionConfig) {
+    this.pool = createPool(config);
+    this.nodeAdminPool = createPool(nodeAdminConfig);
   }
 
   async close(): Promise<void> {
-    await this.pool.end();
+    await Promise.all([this.pool.end(), this.nodeAdminPool.end()]);
   }
 
   async healthcheck(): Promise<void> {
@@ -76,6 +226,8 @@ export class PostgreSQLSessionPersistence implements BackendPersistence {
   }
 
   async assertSchemaVersion(): Promise<void> {
+    await assertRestrictedRole(this.pool, 'paradigm_runtime');
+    await assertRestrictedRole(this.nodeAdminPool, 'paradigm_node_admin');
     const result = await this.pool.query<{ version: number }>(
       'SELECT version FROM schema_version ORDER BY version DESC LIMIT 1',
     );
@@ -85,16 +237,18 @@ export class PostgreSQLSessionPersistence implements BackendPersistence {
   }
 
   async ensureUser(user: UserRecord): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO users(id,record_json,created_at,updated_at)
-       VALUES ($1,$2::jsonb,$3,$4)
-       ON CONFLICT(id) DO NOTHING`,
-      [user.id, JSON.stringify(user), user.createdAt, user.updatedAt],
-    );
+    await withUserTransaction(this.pool, user.id, async (client) => {
+      await client.query(
+        `INSERT INTO users(id,record_json,created_at,updated_at)
+         VALUES ($1,$2::jsonb,$3,$4)
+         ON CONFLICT(id) DO NOTHING`,
+        [user.id, JSON.stringify(user), user.createdAt, user.updatedAt],
+      );
+    });
   }
 
   async seedLegacyNodes(nodes: readonly NodeRecord[], updatedAt: number): Promise<void> {
-    const client = await this.pool.connect();
+    const client = await this.nodeAdminPool.connect();
     try {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock(74299377)');
@@ -152,7 +306,7 @@ export class PostgreSQLSessionPersistence implements BackendPersistence {
   }
 
   async registerNode(node: NodeRegistration, updatedAt: number): Promise<NodeRegistryEntry> {
-    const client = await this.pool.connect();
+    const client = await this.nodeAdminPool.connect();
     try {
       await client.query('BEGIN');
       await client.query('SELECT pg_advisory_xact_lock(74299377)');
@@ -194,32 +348,36 @@ export class PostgreSQLSessionPersistence implements BackendPersistence {
   }
 
   async getHttpReplay(key: string, userId: string, route: string): Promise<HttpReplay | null> {
-    const result = await this.pool.query(
-      `SELECT replay_key,user_id,route,request_hash,response_status,response_json
-       FROM http_replays WHERE replay_key=$1 AND user_id=$2 AND route=$3`,
-      [key, userId, route],
-    );
-    if (!result.rowCount) return null;
-    const row = result.rows[0];
-    return {
-      replayKey: String(row.replay_key),
-      userId: String(row.user_id),
-      route: String(row.route),
-      requestHash: String(row.request_hash),
-      responseStatus: Number(row.response_status),
-      response: decode(row.response_json),
-    };
+    return withUserTransaction(this.pool, userId, async (client) => {
+      const result = await client.query(
+        `SELECT replay_key,user_id,route,request_hash,response_status,response_json
+         FROM http_replays WHERE replay_key=$1 AND user_id=$2 AND route=$3`,
+        [key, userId, route],
+      );
+      if (!result.rowCount) return null;
+      const row = result.rows[0];
+      return {
+        replayKey: String(row.replay_key),
+        userId: String(row.user_id),
+        route: String(row.route),
+        requestHash: String(row.request_hash),
+        responseStatus: Number(row.response_status),
+        response: decode(row.response_json),
+      };
+    });
   }
 
   async saveHttpReplay(replay: HttpReplay): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO http_replays(replay_key,user_id,route,request_hash,response_status,response_json)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb) ON CONFLICT(replay_key,user_id,route) DO NOTHING`,
-      [
-        replay.replayKey, replay.userId, replay.route, replay.requestHash,
-        replay.responseStatus, JSON.stringify(replay.response),
-      ],
-    );
+    await withUserTransaction(this.pool, replay.userId, async (client) => {
+      await client.query(
+        `INSERT INTO http_replays(replay_key,user_id,route,request_hash,response_status,response_json)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb) ON CONFLICT(replay_key,user_id,route) DO NOTHING`,
+        [
+          replay.replayKey, replay.userId, replay.route, replay.requestHash,
+          replay.responseStatus, JSON.stringify(replay.response),
+        ],
+      );
+    });
   }
 
   async acquireHttpReplayLock(
@@ -269,34 +427,21 @@ export class PostgreSQLSessionPersistence implements BackendPersistence {
     };
   }
 
-  async snapshot(): Promise<PersistenceSnapshot> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      const snapshot = await loadSnapshot(client);
-      await client.query('COMMIT');
-      return snapshot;
-    } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch (rollbackError) {
-        throw new AggregateError(
-          [error, rollbackError],
-          'PostgreSQL snapshot and rollback both failed.',
-        );
-      }
-      throw error;
-    } finally {
-      client.release();
-    }
+  async snapshot(userId?: UserRecord['id']): Promise<PersistenceSnapshot> {
+    if (!userId) throw new Error('A verified user identity is required for PostgreSQL snapshots.');
+    return withUserTransaction(
+      this.pool,
+      userId,
+      (client) => loadSnapshot(client),
+      true,
+    );
   }
 
   async transaction<T>(
+    userId: UserRecord['id'],
     work: (transaction: SessionPersistenceTransaction) => T,
   ): Promise<T> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    return withUserTransaction(this.pool, userId, async (client) => {
       await client.query('SELECT pg_advisory_xact_lock(74299377)');
       const staged = await loadSnapshot(client);
       const dirty = {
@@ -342,21 +487,8 @@ export class PostgreSQLSessionPersistence implements BackendPersistence {
 
       const result = work(transaction);
       await this.flushChanges(client, dirty);
-      await client.query('COMMIT');
       return result;
-    } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch (rollbackError) {
-        throw new AggregateError(
-          [error, rollbackError],
-          'PostgreSQL transaction and rollback both failed.',
-        );
-      }
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   private async flushChanges(

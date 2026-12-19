@@ -16,7 +16,8 @@
     "production-config:test": "tsx productionConfig.test.ts",
     "domain:test": "tsx canonicalDomain.test.ts && tsx sessionProcessor.test.ts && tsx scoringPipeline.test.ts",
     "registry:test": "tsx nodeInteractionRegistry.test.ts",
-    "test": "npm run backend:test && npm run domain:test && npm run stage76:test && npm run registry:test && npm run auth:test && npm run production-config:test"
+    "production-rls:test": "tsx productionRls.test.ts",
+    "test": "npm run backend:test && npm run domain:test && npm run stage76:test && npm run registry:test && npm run auth:test && npm run production-config:test && npm run production-rls:test"
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "2.2.0",

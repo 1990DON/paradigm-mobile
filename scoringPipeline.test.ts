@@ -392,7 +392,7 @@ export async function runScoringPipelineTests(): Promise<void> {
     const store = new InMemorySessionPersistence([user], [verifiedCourt]);
     let threw = false;
     try {
-      store.transaction((tx) => {
+      store.transaction(userId, (tx) => {
         tx.saveUser({ id: userId, createdAt: 0, updatedAt: 1 });
         throw new Error('forced transaction failure');
       });

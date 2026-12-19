@@ -86,7 +86,7 @@ export class SQLiteSessionPersistence implements BackendPersistence {
   }
 
   registerNode(node: NodeRegistration, updatedAt: number): NodeRegistryEntry {
-    return this.transaction(() => {
+    return this.runTransaction(() => {
       const existing = this.db.prepare(
         'SELECT version FROM node_registry WHERE id=?',
       ).get(node.id) as SqlRow | undefined;
@@ -249,7 +249,7 @@ export class SQLiteSessionPersistence implements BackendPersistence {
     }
   }
 
-  snapshot(): PersistenceSnapshot {
+  snapshot(_userId?: UserRecord['id']): PersistenceSnapshot {
     const users = (this.db.prepare('SELECT record_json FROM users ORDER BY id').all() as SqlRow[])
       .map((row) => JSON.parse(String(row.record_json)) as UserRecord);
     const nodes = (this.db.prepare('SELECT record_json FROM nodes ORDER BY id').all() as SqlRow[])
@@ -275,7 +275,14 @@ export class SQLiteSessionPersistence implements BackendPersistence {
     return { users, nodes, sessions, observations, events, xpEntries };
   }
 
-  transaction<T>(work: (transaction: SessionPersistenceTransaction) => T): T {
+  transaction<T>(
+    _userId: UserRecord['id'],
+    work: (transaction: SessionPersistenceTransaction) => T,
+  ): T {
+    return this.runTransaction(work);
+  }
+
+  private runTransaction<T>(work: (transaction: SessionPersistenceTransaction) => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     const staged = this.snapshot();
     let result: T;

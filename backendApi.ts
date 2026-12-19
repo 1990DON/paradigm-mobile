@@ -122,13 +122,14 @@ export function createDevelopmentBackend(databaseFile: string): DevelopmentBacke
 
 export async function createProductionBackend(
   databaseUrl: string,
+  nodeAdminDatabaseUrl: string,
   supabaseUrl: string,
 ): Promise<BackendInstance> {
   const verifyToken = createSupabaseAccessTokenVerifier({
     supabaseUrl,
     nodeEnvironment: 'production',
   });
-  const persistence = new PostgreSQLSessionPersistence(databaseUrl);
+  const persistence = new PostgreSQLSessionPersistence(databaseUrl, nodeAdminDatabaseUrl);
   try {
     await persistence.assertSchemaVersion();
   } catch (error) {

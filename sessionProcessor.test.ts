@@ -166,7 +166,7 @@ export async function runSessionProcessorTests(): Promise<void> {
     const retryObservation = (await processor.acceptObservation(observation));
     assert(firstObservation.accepted && retryObservation.accepted, 'Observation and exact retry must succeed.');
     equal(
-      (await processor.getHistory()).observations.length,
+      (await processor.getHistory(userId)).observations.length,
       1,
       'Duplicate observation retry must not add a second record.',
     );
@@ -188,7 +188,7 @@ export async function runSessionProcessorTests(): Promise<void> {
     };
     assert((await processor.acceptEvent(event)).accepted, 'Canonical event must be accepted.');
     assert((await processor.acceptEvent(event)).accepted, 'Exact event retry must be accepted.');
-    equal((await processor.getHistory()).events.length, 1, 'Duplicate event retry must not duplicate history.');
+    equal((await processor.getHistory(userId)).events.length, 1, 'Duplicate event retry must not duplicate history.');
     assert(
       !(await processor.acceptEvent({ ...event, occurredAt: 1300 })).accepted,
       'Conflicting event key reuse must fail.',
@@ -313,11 +313,11 @@ export async function runSessionProcessorTests(): Promise<void> {
       assert(created.accepted, `${category} session must be distinct and valid.`);
       (await processor.startSession(inputId, userId));
     }
-    const history = (await processor.getHistory());
+    const history = (await processor.getHistory(userId));
     equal(history.sessions.length, 3, 'Three activity categories must remain separate.');
     equal(new Set(history.sessions.map((item) => item.activity.activityType)).size, 3, 'Category replay set');
-    const first = (await processor.deriveState());
-    const second = (await processor.deriveState());
+    const first = (await processor.deriveState(userId));
+    const second = (await processor.deriveState(userId));
     equal(JSON.stringify(first), JSON.stringify(second), 'Derived state must be deterministic.');
   }
 
@@ -372,7 +372,7 @@ export async function runSessionProcessorTests(): Promise<void> {
     };
     assert((await processor.recordAward(entry)).accepted, 'Legitimate XP award must be accepted.');
     assert((await processor.recordAward(entry)).accepted, 'Exact XP retry must be accepted.');
-    equal((await processor.getHistory()).xpEntries.length, 1, 'XP duplicate must not add twice.');
+    equal((await processor.getHistory(userId)).xpEntries.length, 1, 'XP duplicate must not add twice.');
     assert(
       !(await processor.recordAward({ ...entry, amount: 50 })).accepted,
       'Conflicting award replay must fail.',
@@ -384,7 +384,7 @@ export async function runSessionProcessorTests(): Promise<void> {
     const stagedStore = walkingProcessor().store;
     let rollbackThrew = false;
     try {
-      stagedStore.transaction((tx) => {
+      stagedStore.transaction(userId, (tx) => {
         tx.saveSession({
           lifecycle: 'created',
           activity: {
@@ -405,10 +405,13 @@ export async function runSessionProcessorTests(): Promise<void> {
     equal(stagedStore.snapshot().sessions.length, 0, 'Staged mutations must roll back.');
 
     class FailingPersistence implements SessionPersistence {
-      snapshot(): ReturnType<InMemorySessionPersistence['snapshot']> {
+      snapshot(_userId?: UserRecord['id']): ReturnType<InMemorySessionPersistence['snapshot']> {
         return new InMemorySessionPersistence([user], [verifiedCourt]).snapshot();
       }
-      transaction<T>(_work: (transaction: SessionPersistenceTransaction) => T): T {
+      transaction<T>(
+        _userId: UserRecord['id'],
+        _work: (transaction: SessionPersistenceTransaction) => T,
+      ): T {
         throw new Error('simulated storage failure');
       }
     }

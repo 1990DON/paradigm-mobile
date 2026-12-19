@@ -8,6 +8,7 @@ async function start(): Promise<void> {
   const config = readProductionConfig();
   const backend = await createProductionBackend(
     config.databaseUrl,
+    config.nodeAdminDatabaseUrl,
     config.supabaseUrl,
   );
   let stopping = false;
