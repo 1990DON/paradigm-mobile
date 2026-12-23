@@ -1,14 +1,16 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import {
   createDevelopmentBackend,
   createBackendServer,
   DevelopmentBackend,
   DEFAULT_LOOPBACK_HOST,
 } from './backendApi';
-import { EXISTING_NODE_RECORDS, parseUserId } from './canonicalDomain';
+import { EXISTING_NODE_RECORDS } from './canonicalDomain';
 import { SQLiteSessionPersistence } from './sqlitePersistence';
+import { createSupabaseAccessTokenVerifier } from './supabaseAuth';
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -191,12 +193,28 @@ async function runBackendApiTests(): Promise<void> {
 
   const identityStore = new SQLiteSessionPersistence(join(directory, 'identity.sqlite'));
   identityStore.seedLegacyNodes(EXISTING_NODE_RECORDS, Date.now());
+  const { privateKey, publicKey } = await generateKeyPair('RS256');
+  const jwk = await exportJWK(publicKey);
+  const verifyToken = createSupabaseAccessTokenVerifier({
+    supabaseUrl: 'https://project.supabase.co',
+    nodeEnvironment: 'test',
+    getKey: createLocalJWKSet({
+      keys: [{ ...jwk, kid: 'api-test-key', alg: 'RS256', use: 'sig' }],
+    }),
+  });
+  const signedToken = await new SignJWT({ role: 'authenticated' })
+    .setProtectedHeader({ alg: 'RS256', kid: 'api-test-key' })
+    .setIssuer('https://project.supabase.co/auth/v1')
+    .setAudience('authenticated')
+    .setIssuedAt()
+    .setExpirationTime('5m')
+    .setSubject('supabase-user-42')
+    .sign(privateKey);
   const authenticated = createBackendServer(
     identityStore,
     {
       mode: 'supabase',
-      verifyToken: async (token) =>
-        token === 'signed-user-token' ? parseUserId('supabase-user-42') : null,
+      verifyToken,
     },
     'test-postgresql',
   );
@@ -206,12 +224,15 @@ async function runBackendApiTests(): Promise<void> {
     {
       method: 'POST',
       headers: {
-        authorization: 'Bearer signed-user-token',
+        authorization: `Bearer ${signedToken}`,
         'content-type': 'application/json',
       },
       body: JSON.stringify({
         id: 'session-derived-identity',
         userId: 'spoofed-client-user',
+        sub: 'spoofed-client-subject',
+        role: 'service_role',
+        'request.jwt.claim.sub': 'spoofed-guc-subject',
         category: 'walking',
         startedAt: 3000,
         walking: { distanceMeters: 100, distanceSource: 'simulated' },
@@ -226,6 +247,25 @@ async function runBackendApiTests(): Promise<void> {
     identityValue.session?.activity?.userId === 'supabase-user-42',
     'Session identity must come from the verified token, not request JSON.',
   );
+  const forgedTokenResponse = await fetch(
+    `http://${DEFAULT_LOOPBACK_HOST}:${authenticatedAddress.port}/v1/sessions`,
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${signedToken}x`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        id: 'session-forged-token',
+        userId: 'forged-user',
+        'request.jwt.claim.sub': 'forged-user',
+        category: 'walking',
+        startedAt: 3001,
+        walking: { distanceMeters: 100, distanceSource: 'simulated' },
+      }),
+    },
+  );
+  assert(forgedTokenResponse.status === 401, 'Invalidly signed JWTs must not establish a database identity.');
   const sharedTokenOnly = await fetch(
     `http://${DEFAULT_LOOPBACK_HOST}:${authenticatedAddress.port}/v1/history`,
     { headers: { 'x-api-key': 'stage75-test-token' } },
@@ -235,7 +275,10 @@ async function runBackendApiTests(): Promise<void> {
 
   await close(restarted);
   rmSync(directory, { recursive: true });
-  process.stdout.write('Stage 7.5 backend API integration tests: PASS\n');
+  process.stdout.write(
+    'Stage 7.5 backend API integration tests: PASS\n' +
+    'PASS: signed JWT identity overrides forged body claims; altered signatures are rejected.\n',
+  );
 }
 
 void runBackendApiTests().catch((error) => {

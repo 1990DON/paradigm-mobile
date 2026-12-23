@@ -103,7 +103,7 @@ async function withUserTransaction<T>(
       [userId],
     );
     const identity = await client.query<{ user_id: string | null }>(
-      'SELECT auth.uid()::text AS user_id',
+      'SELECT public.paradigm_auth_uid()::text AS user_id',
     );
     if (identity.rows[0]?.user_id !== userId) {
       throw new Error('PostgreSQL auth.uid() did not match the verified request identity.');

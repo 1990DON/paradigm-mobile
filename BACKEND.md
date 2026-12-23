@@ -69,10 +69,17 @@ CREATE ROLE paradigm_node_admin LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPL
 
 The Node PostgreSQL driver does not inherit the caller's Supabase JWT context.
 After the API verifies the bearer token, it sets `request.jwt.claim.sub` with
-`set_config(..., true)` inside each user-scoped transaction, then verifies that
-`auth.uid()` resolves to that same user before querying. The transaction-local
-claim is cleared by commit or rollback, preventing identity reuse across pooled
-connections. Client-supplied user IDs are not used to establish this context.
+`set_config(..., true)` inside each user-scoped transaction, then verifies the
+identity before querying. The Paradigm-owned `public.paradigm_auth_uid()`
+security-definer function delegates to Supabase's `auth.uid()` without granting
+the runtime role access to the managed `auth` schema. It has no arguments, an
+empty `search_path`, and execute permission only for `paradigm_runtime`;
+authenticated-role RLS policies continue to call Supabase's `auth.uid()`
+directly. The transaction-local claim is cleared by commit or rollback,
+preventing identity reuse across pooled connections. Client-supplied user IDs
+are not used to establish this context. A holder of the runtime database
+credential can set PostgreSQL custom claims directly, so that credential must
+remain server-only and must never be exposed to mobile clients.
 
 Apply the checked-in schema to a **new, empty** Supabase project only after
 configuring all three distinct runtime, node-administration, and migration URLs

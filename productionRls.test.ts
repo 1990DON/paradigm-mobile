@@ -133,8 +133,11 @@ function assert(condition: unknown, message: string): asserts condition {
 const bootstrapSql = `
 CREATE ROLE anon NOLOGIN;
 CREATE ROLE authenticated NOLOGIN;
+CREATE ROLE service_role NOLOGIN;
 CREATE ROLE paradigm_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE paradigm_node_admin LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT EXECUTE ON FUNCTIONS TO service_role;
 CREATE SCHEMA auth;
 CREATE FUNCTION auth.uid() RETURNS uuid
 LANGUAGE sql STABLE
@@ -146,8 +149,7 @@ AS $$
 $$;
 GRANT USAGE ON SCHEMA auth, public TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated;
-GRANT USAGE ON SCHEMA auth, public TO paradigm_runtime;
-GRANT EXECUTE ON FUNCTION auth.uid() TO paradigm_runtime;
+GRANT USAGE ON SCHEMA public TO paradigm_runtime;
 GRANT USAGE ON SCHEMA public TO paradigm_node_admin;
 `;
 
@@ -209,6 +211,35 @@ BEGIN
   IF has_schema_privilege('paradigm_runtime','public','CREATE') OR
      has_schema_privilege('paradigm_node_admin','public','CREATE') THEN
     RAISE EXCEPTION 'An application role can create objects in the public schema';
+  END IF;
+  IF has_schema_privilege('paradigm_runtime','auth','USAGE') OR
+     NOT has_schema_privilege('authenticated','auth','USAGE') OR
+     NOT has_function_privilege('authenticated','auth.uid()','EXECUTE') THEN
+    RAISE EXCEPTION 'Auth schema access does not match the Supabase role boundary';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_proc p
+    JOIN pg_roles owner ON owner.oid = p.proowner
+    WHERE p.oid = 'public.paradigm_auth_uid()'::regprocedure
+      AND owner.rolname = current_user
+      AND owner.rolname NOT IN ('paradigm_runtime','paradigm_node_admin')
+      AND p.prosecdef
+      AND p.pronargs = 0
+      AND p.prorettype = 'uuid'::regtype
+      AND p.proconfig @> ARRAY['search_path=""']::text[]
+      AND regexp_replace(p.prosrc, '[[:space:]]', '', 'g') = 'SELECTauth.uid()'
+      AND has_function_privilege('paradigm_runtime',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('anon',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('authenticated',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('paradigm_node_admin',p.oid,'EXECUTE')
+      AND NOT has_function_privilege('service_role',p.oid,'EXECUTE')
+      AND NOT EXISTS (
+        SELECT 1 FROM aclexplode(p.proacl) acl
+        WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE'
+      )
+  ) THEN
+    RAISE EXCEPTION 'Auth bridge ownership, search_path, definition, or grants are unsafe';
   END IF;
   IF pg_has_role('anon','postgres','MEMBER') OR
      pg_has_role('authenticated','postgres','MEMBER') OR
@@ -360,6 +391,13 @@ DECLARE
   denied boolean;
 BEGIN
   IF auth.uid()::text <> '${aliceId}' THEN RAISE EXCEPTION 'Alice claim was not resolved'; END IF;
+  denied := false;
+  BEGIN
+    EXECUTE 'SELECT public.paradigm_auth_uid()';
+  EXCEPTION WHEN insufficient_privilege THEN
+    denied := true;
+  END;
+  IF NOT denied THEN RAISE EXCEPTION 'authenticated unexpectedly executed the runtime auth bridge'; END IF;
   SELECT count(*) INTO actual_count FROM users;
   IF actual_count <> 1 OR EXISTS (SELECT 1 FROM users WHERE id <> auth.uid()::text) THEN
     RAISE EXCEPTION 'Alice user-row isolation failed';
@@ -483,7 +521,14 @@ DECLARE
   affected_rows integer;
   denied boolean;
 BEGIN
-  IF auth.uid()::text <> '${aliceId}' THEN RAISE EXCEPTION 'Runtime Alice claim was not resolved'; END IF;
+  IF public.paradigm_auth_uid()::text <> '${aliceId}' THEN RAISE EXCEPTION 'Runtime Alice claim was not resolved'; END IF;
+  denied := false;
+  BEGIN
+    EXECUTE 'SELECT auth.uid()';
+  EXCEPTION WHEN insufficient_privilege THEN
+    denied := true;
+  END;
+  IF NOT denied THEN RAISE EXCEPTION 'Runtime unexpectedly has direct auth schema access'; END IF;
   IF EXISTS (
     SELECT 1 FROM pg_auth_members membership
     JOIN pg_roles role_entry ON role_entry.oid=membership.member
@@ -492,11 +537,11 @@ BEGIN
     RAISE EXCEPTION 'Runtime role unexpectedly inherits another role';
   END IF;
   SELECT count(*) INTO actual_count FROM users;
-  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM users WHERE id <> auth.uid()::text) THEN
+  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM users WHERE id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime Alice user isolation failed';
   END IF;
   SELECT count(*) INTO actual_count FROM sessions;
-  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM sessions WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM sessions WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime Alice session isolation failed';
   END IF;
   IF (SELECT count(*) FROM nodes) <> 1 OR (SELECT count(*) FROM node_registry) <> 1 THEN
@@ -534,19 +579,19 @@ BEGIN
   ) VALUES ('runtime-replay-a','${aliceId}','POST /test','hash',200,'{}');
 
   SELECT count(*) INTO actual_count FROM observations;
-  IF actual_count <> 2 OR EXISTS (SELECT 1 FROM observations WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 2 OR EXISTS (SELECT 1 FROM observations WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime observation access or persistence failed';
   END IF;
   SELECT count(*) INTO actual_count FROM events;
-  IF actual_count <> 2 OR EXISTS (SELECT 1 FROM events WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 2 OR EXISTS (SELECT 1 FROM events WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime event access or persistence failed';
   END IF;
   SELECT count(*) INTO actual_count FROM xp_entries;
-  IF actual_count <> 2 OR EXISTS (SELECT 1 FROM xp_entries WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 2 OR EXISTS (SELECT 1 FROM xp_entries WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime XP access or persistence failed';
   END IF;
   SELECT count(*) INTO actual_count FROM http_replays;
-  IF actual_count <> 2 OR EXISTS (SELECT 1 FROM http_replays WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 2 OR EXISTS (SELECT 1 FROM http_replays WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime replay isolation failed';
   END IF;
 
@@ -663,29 +708,29 @@ DO $$
 DECLARE
   actual_count integer;
 BEGIN
-  IF auth.uid()::text <> '${bobId}' THEN RAISE EXCEPTION 'Runtime Bob claim was not resolved'; END IF;
+  IF public.paradigm_auth_uid()::text <> '${bobId}' THEN RAISE EXCEPTION 'Runtime Bob claim was not resolved'; END IF;
   SELECT count(*) INTO actual_count FROM users;
-  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM users WHERE id <> auth.uid()::text) THEN
+  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM users WHERE id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime Bob user isolation failed';
   END IF;
   SELECT count(*) INTO actual_count FROM sessions;
-  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM sessions WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM sessions WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime Bob session isolation failed';
   END IF;
   SELECT count(*) INTO actual_count FROM observations;
-  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM observations WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM observations WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime Bob observation isolation failed';
   END IF;
   SELECT count(*) INTO actual_count FROM events;
-  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM events WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM events WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime Bob event isolation failed';
   END IF;
   SELECT count(*) INTO actual_count FROM xp_entries;
-  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM xp_entries WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM xp_entries WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime Bob XP isolation failed';
   END IF;
   SELECT count(*) INTO actual_count FROM http_replays;
-  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM http_replays WHERE user_id <> auth.uid()::text) THEN
+  IF actual_count <> 1 OR EXISTS (SELECT 1 FROM http_replays WHERE user_id <> public.paradigm_auth_uid()::text) THEN
     RAISE EXCEPTION 'Runtime Bob replay isolation failed';
   END IF;
 END
@@ -699,6 +744,15 @@ BEGIN
   IF current_user <> 'paradigm_node_admin' THEN
     RAISE EXCEPTION 'Node administrator connection uses an unexpected role';
   END IF;
+  IF has_function_privilege(current_user,'public.paradigm_auth_uid()','EXECUTE') THEN
+    RAISE EXCEPTION 'Node administrator can execute the runtime auth bridge';
+  END IF;
+  BEGIN
+    EXECUTE 'SELECT public.paradigm_auth_uid()';
+  EXCEPTION WHEN insufficient_privilege THEN
+    denied := true;
+  END;
+  IF NOT denied THEN RAISE EXCEPTION 'Node administrator unexpectedly executed the runtime auth bridge'; END IF;
   IF (SELECT count(*) FROM nodes) <> 1 OR (SELECT count(*) FROM node_registry) <> 1 THEN
     RAISE EXCEPTION 'Node administrator cannot read node data';
   END IF;
@@ -724,6 +778,13 @@ BEGIN
     denied := true;
   END;
   IF NOT denied THEN RAISE EXCEPTION 'anon unexpectedly read sessions'; END IF;
+  denied := false;
+  BEGIN
+    EXECUTE 'SELECT public.paradigm_auth_uid()';
+  EXCEPTION WHEN insufficient_privilege THEN
+    denied := true;
+  END;
+  IF NOT denied THEN RAISE EXCEPTION 'anon unexpectedly executed the runtime auth bridge'; END IF;
   denied := false;
   BEGIN
     INSERT INTO public.sessions(id,user_id,lifecycle,activity_json,started_at)
@@ -845,6 +906,7 @@ async function runProductionRlsTests(): Promise<void> {
       `PostgreSQL ${serverVersion}; network=none; no published ports.\n` +
       'Migration 001 applied to disposable PostgreSQL only.\n' +
       'PASS: non-owner runtime/node-admin roles, grants, RLS/FORCE RLS flags, and client restrictions.\n' +
+      'PASS: runtime has no auth schema USAGE; bridge owner, search_path, body, and restricted EXECUTE grants verified.\n' +
       'PASS: distinct auth.uid() claim isolation for users, sessions, observations, events, XP, and personal history.\n' +
       'PASS: runtime writes only permitted user data; cross-user writes and node writes are denied.\n' +
       'PASS: node administrator can update nodes only and cannot read user data.\n' +
